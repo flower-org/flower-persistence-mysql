@@ -1,0 +1,530 @@
+# flower-persistence-mysql and flower-cluster: data model and transactions - Design
+
+Status: draft, for review before implementation.
+
+Three modules own tables in one MySQL / MariaDB / Galera database, and flower-cluster joins them:
+
+| Module | Owns | Knows about |
+|---|---|---|
+| [Ephemra](../../Ephemra/docs/design.md) | `ephemeral_entity`, `ephemeral_node`, `ephemeral_node_mark` | nothing else |
+| [F-Locker](../../F-Locker/README.md) | `flocker_lock`, `flocker_resource`, `flocker_parenthood` | nothing else |
+| flower-persistence-mysql | `flower_flow` | flower-persistence |
+| flower-cluster | `cluster_executor_node` | all three |
+
+flower-persistence-mysql is a complete `FlowStore` on its own: without flower-cluster it runs with no-op hooks,
+for a single process. flower-cluster adds ownership through hooks that write in the store's transactions. Nothing
+below changes Ephemra or F-Locker.
+
+Terms: a FlowType is a `@FlowType` class, a Flow one instance of it. An *execution* is one run of a Flow in one
+process, from its start or resume until it ends or stops; a Flow has many executions over its life, at most one
+of them owning it at a time.
+
+## Goals
+
+1. Every write of a Flow's record, `save` and `fail`, is conditional on its version, and in the cluster also on
+   the writing execution's ownership, checked in the write's own transaction.
+2. Ownership belongs to an execution, never to a FlowId: a stale execution can't obtain a newer execution's
+   ownership, even in the same process.
+3. Losing an executor process releases all its Flows atomically, in Ephemra's delete hook.
+4. flower-persistence stays ownership-agnostic; flower-persistence-mysql stays cluster-agnostic.
+
+## Data model
+
+All table names are configurable, the same way in every module: Ephemra's `MySqlTables`, F-Locker's
+`FLockerTables`, and `FlowStoreTables` here, with `ClusterTables` in flower-cluster. Each renders its schema
+file with the configured names. The defaults above use `flocker_` names for F-Locker, instead of its bare
+defaults `lock` / `resource` / `parenthood`, which are too generic for a shared database.
+
+### `flower_flow` (flower-persistence-mysql)
+
+```sql
+CREATE TABLE IF NOT EXISTS flower_flow (
+  -- The Flow's key in the database; in the cluster also its F-Locker resource id. Never reused, see below.
+  flow_key        BIGINT       NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  -- The canonical FlowerId string. ASCII: a 1024-character key stays within InnoDB's 3072-byte index limit, and a
+  -- FlowerId chain takes 38 characters per level, so 26 levels of child Flows fit.
+  flow_id         VARCHAR(1024) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  -- Reserved for child Flows (Flower H6); NULL until then
+  parent_flow_key BIGINT       NULL,
+  flow_type_name  VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+  -- FlowStatus: RUNNING, FINISHED, FAILED. Not an ENUM, so adding a value needs no table rebuild.
+  status          VARCHAR(16)  CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  version         BIGINT       NOT NULL,
+  -- Checkpoint name; NULL for records written by fail()
+  at              VARCHAR(32)  CHARACTER SET ascii COLLATE ascii_bin NULL,
+  -- When the checkpoint's Transition is due; only for checkpoints with one
+  execute_at      DATETIME(3)  NULL,
+  checkpoint      MEDIUMBLOB   NULL,
+  failure         TEXT CHARACTER SET utf8mb4 NULL,
+  created_at      DATETIME(3)  NOT NULL,
+  updated_at      DATETIME(3)  NOT NULL,
+  UNIQUE KEY uk_flow_id (flow_id),
+  KEY idx_status_type_due (status, flow_type_name, execute_at),
+  FOREIGN KEY (parent_flow_key) REFERENCES flower_flow (flow_key)
+) ENGINE = InnoDB;
+```
+
+- **`flow_key` is the F-Locker resource id.** That's the whole mapping between string FlowIds and F-Locker's
+  BIGINT ids: one row, two keys. There's no foreign key between `flower_flow` and `flocker_resource`: the
+  resource is created after the row, in the same transaction, from the row's generated key (see
+  [Create](#create-the-first-write)). A foreign key would need the id before the insert, i.e. a sequence row,
+  a write hot spot that every create on Galera would certify against. Integrity is the transactions' job, and
+  a check query finds violations: RUNNING rows without a resource, resources without a row.
+- **Keys are never reused.** F-Locker's ownership tokens are (resource id, lock id, generation); a reused
+  `flow_key` would let a token of a purged Flow match a new one. AUTO_INCREMENT counters persist across
+  restarts on MySQL 8 and MariaDB 10.2.4+, so deleting the newest rows doesn't make their keys come back. On
+  Galera, `wsrep_auto_increment_control` gives nodes disjoint keys: unique, not ordered. Purging final rows is
+  allowed for that reason; resetting the counter (`TRUNCATE`, `ALTER TABLE ... AUTO_INCREMENT`) isn't.
+- `flow_id` holds canonical ids only: `FlowerPersistence.resume` refuses others.
+- `execute_at` comes from the writing executor's clock (`FlowSave.executeAt`), already whole milliseconds, in
+  UTC (see [Due times](#due-times)); pick-up compares it with the database's `UTC_TIMESTAMP(3)`. Clock skew
+  between them only shifts when a Flow is picked up, never correctness.
+
+### `cluster_executor_node` (flower-cluster)
+
+```sql
+-- One row per executor process (Ephemra node) that's alive, with the F-Locker lock its executions own Flows with.
+CREATE TABLE IF NOT EXISTS cluster_executor_node (
+  ephemeral_node_id VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL PRIMARY KEY,
+  lock_id           BIGINT      NOT NULL,
+  UNIQUE KEY uk_lock (lock_id),
+  FOREIGN KEY (ephemeral_node_id) REFERENCES ephemeral_node (ephemeral_node_id),
+  FOREIGN KEY (lock_id) REFERENCES flocker_lock (lock_id)
+) ENGINE = InnoDB;
+```
+
+- An executor is an Ephemra entity (a stable name); each process run of it is an Ephemra node with its own F-Locker
+  lock. A restarted executor gets a new node and a new lock, so nothing from its previous run is still owned by it.
+- All executions in one process share the process's lock. What tells them apart is F-Locker's
+  `ownership_generation`: each acquisition of a Flow's resource increments it, so a token is (flow_key, lock_id,
+  generation), and an older execution's token stops matching as soon as the Flow is acquired again, by any process
+  including this one.
+
+## Execution context (change to flower-persistence)
+
+The ownership token has to reach every write of the execution that holds it, and only that execution's writes.
+`FlowStore.save` currently gets a `FlowSave` with the FlowId, and `fail` gets the FlowId: looking the token up by
+FlowId is exactly what must not happen. So the execution carries it.
+
+```java
+/** One execution of a Flow, as the store sees it. Supplied and read by the store's user (flower-cluster); to
+ *  flower-persistence it's opaque apart from the bookkeeping below. Never serialized. */
+public abstract class ExecutionContext {
+  /** A new context without ownership, for standalone stores. A new one per execution, never a shared constant: a
+   *  context's bookkeeping (below) is mutable, and two executions sharing it would read each other's, e.g. one's
+   *  final write making the other skip its fallback failure write. */
+  public static ExecutionContext none() {
+    return new ExecutionContext() {};
+  }
+
+  private final AtomicBoolean ended = new AtomicBoolean();
+  // Kept by flower-persistence. storeVersion: the record's version as this execution knows it; set from
+  // StoredFlow.version() on resume, 0 on start (no record yet), and advanced after each acknowledged write
+  private final AtomicLong storeVersion = new AtomicLong();
+  private final AtomicBoolean finalRecordWritten = new AtomicBoolean();
+
+  /** The record's version as this execution knows it: the resumed record's, or its last acknowledged write's;
+   *  0 if there's no record yet. */
+  public final long storeVersion() { ... }
+  /** Whether an acknowledged write of this execution made the record FINISHED or FAILED. */
+  public final boolean finalRecordWritten() { ... }
+
+  /** Ends the execution. flower-persistence may call it from several paths (below); only the first call reaches
+   *  onEnded. */
+  final void end() {
+    if (ended.compareAndSet(false, true)) {
+      onEnded();
+    }
+  }
+
+  /** Called exactly once, after the execution's last write. Must not block, and must not throw. */
+  protected void onEnded() {}
+}
+
+/** Creates the context of an execution started without one (plain runFlow). Must not block. May throw, to refuse
+ *  the execution: a clustered store does. */
+@FunctionalInterface
+public interface ExecutionContextFactory {
+  ExecutionContext newExecution(String flowId, String flowTypeName);
+}
+```
+
+An abstract class rather than an interface, so that exactly-once and the bookkeeping are enforced in one place
+instead of by every implementation.
+
+### Starting and resuming
+
+Every execution with ownership needs a reliable end, and only its `FlowFuture` gives one: Flower doesn't
+guarantee that `PersistenceProfile` sees the execution end. A failing `AFTER_FLOW` finalizer makes
+`FLOW_EXCEPTION` run too; a failure while the Flow is being created fails its future with neither Event; and a
+failing finalizer skips the finalizers after it (`EventRunUtil`), so another EventProfile's throwing
+`FLOW_EXCEPTION` finalizer skips `PersistenceProfile`'s, which runs last. So flower-persistence starts and resumes
+executions that have a context itself, holding their futures:
+
+```java
+public <T> FlowFuture<T> start(T flow, ExecutionContext execution);   // new
+public FlowFuture<?> resume(StoredFlow stored, ExecutionContext execution);
+// Existing, unchanged: resume(StoredFlow) passes ExecutionContext.none(); plain runFlow() asks the factory
+```
+
+- `start` registers `execution` for the `flow` object (by identity), then calls the engine's `runFlow(flow)`.
+  `PersistenceProfile` takes it on the execution's first write, whichever that is: normally `BEFORE_FLOW`'s
+  save, but it can be a `FLOW_EXCEPTION` `fail` if a failure came before that save ran. The registration is
+  removed when it's taken, or when the future completes.
+- `resume` puts `execution` in the `PersistenceProfile` state it creates, and sets its `storeVersion` to
+  `StoredFlow.version()`, as it already does for the profile's own `storeVersion`.
+- **Plain `runFlow`** (the application calls the engine directly): on its first write, `PersistenceProfile` asks
+  `PersistenceDependencies`' `ExecutionContextFactory`. The default returns `none()`, a new context each time, so
+  standalone persistence keeps supporting ordinary `runFlow`. flower-cluster installs a factory that throws: an
+  unmanaged start of a Flow of a clustered FlowType is refused at its first write, before anything is created or
+  owned (its `FLOW_EXCEPTION` `fail` is refused the same way, so it leaves no record). Clustered Flows start with
+  flower-cluster's start method, which calls `FlowerPersistence.start`.
+
+`PersistenceProfile` keeps the context in a `@State` field that's not `@Persist` (and the profile isn't
+`@Persistent`), so it's never in a checkpoint, and every execution has its own. Every write carries it:
+
+```java
+public sealed interface FlowWrite permits FlowSave, FlowFail {
+  String flowId(); String flowTypeName(); long expectedVersion(); ExecutionContext execution();
+  FlowStatus status();
+}
+public record FlowFail(String flowId, String flowTypeName, long expectedVersion, String error,
+    ExecutionContext execution) implements FlowWrite { ... }   // replaces fail(flowId, ..., error)
+```
+
+`FlowSave` gains `execution`; it's excluded from `equals` (identity of a write, not of the record).
+`FlowStore.fail(FlowFail)` replaces the current four-argument `fail`. After each acknowledged write,
+`PersistenceProfile` records it in the context (`storeVersion`, `finalRecordWritten`); flower-cluster's hook
+publishes what the write acquired, e.g. the token of the first write (`committed`, below).
+
+### Ending
+
+`start` and `resume` end the context when the execution's completion future completes, however it completes;
+and `resume` also when it refuses with `FlowResumeException`. All of an execution's writes are done by then: the
+engine awaits `AFTER_FLOW` and `FLOW_EXCEPTION` finalizers before completing it.
+
+That requires the completion future to complete only when the execution has ended, which Flower doesn't
+guarantee yet: `FlowFuture.getFuture()` returns the engine's own `CompletableFuture`, so a caller (or a
+`@FlowRepo` lookup, which returns the same one) can cancel or complete it while the Flow keeps running. Cancelling
+it also ends the engine's own record of the active Flow, so a second resume of the same FlowId would be accepted
+while the first still runs. Fixed in Flower (see [Changes](#changes-by-module)): the engine keeps the completion
+future private and gives out defensive copies (each call a new one, completed with the same value or the same
+exception, never wrapped); cancelling or completing a copy affects only that copy. flower-persistence observes
+its own copy, which completes only when the execution has.
+
+On completion:
+
+1. If the execution failed, no final record was written (`finalRecordWritten` is false), a record exists
+   (`storeVersion` > 0: resumed, or a write was acknowledged), and the failure isn't a persistence failure
+   (`FlowPersistenceException.isCause(error)` is false; one means "continue elsewhere"), then the Flow failed but
+   its failure wasn't recorded: `PersistenceProfile`'s `FLOW_EXCEPTION` finalizer was skipped, or never reached.
+   flower-persistence writes it then: `fail(FlowFail(expectedVersion = storeVersion, ...))`, through the store,
+   fenced like any write. Without it, a resumed execution that fails before its first save would only be
+   released, and picked up to fail the same way again, forever. If this write fails, the record stays RUNNING,
+   and the Flow is resumed elsewhere: at least once.
+2. `end()`. flower-cluster's `onEnded` releases the Flow if it holds a token and no final record was written
+   ([Release](#release)).
+
+Regression tests: cancelling a started and a resumed execution's future while it waits on a delayed Transition
+neither ends its context nor writes or releases anything, and the Flow still finishes normally; a resumed
+execution whose first Step fails, with another EventProfile's `FLOW_EXCEPTION` finalizer throwing, is recorded
+as FAILED.
+
+A context ends exactly once, and only after its execution's last write. Two executions never share a context: a
+context is created per execution, and only ever reaches writes through that execution's `PersistenceProfile`
+state. Executions started with plain `runFlow` (standalone only) are never ended: their
+`none()` contexts have nothing to release. Their bookkeeping is still per execution, since every context is.
+Standalone executions started or resumed through `FlowerPersistence` (e.g. `resume(StoredFlow)`, with `none()`) do
+get the backstop and the fallback failure write. Test: two concurrent standalone resumes, one finishing normally
+while the other's `PersistenceProfile` `FLOW_EXCEPTION` finalizer is skipped; the second still gets its fallback
+failure write.
+
+### Due times
+
+`executeAt` is stored as `DATETIME(3)`, but `Clock.instant()` has up to nanosecond precision, and the checkpoint
+serializer keeps all of it; resume requires the record's and the checkpoint's `executeAt` to be equal, so a
+truncated column would make ordinary delayed Flows unresumable. `PersistenceProfile.executeAt` therefore
+normalizes once, before both the checkpoint bytes and the `FlowSave` are built: rounded **up** to the next
+millisecond, so losing precision can't make a Transition run early (clock skew between executors can,
+and is a separate matter). `FlowSave` and `StoredFlow` reject an `executeAt` with
+sub-millisecond precision, so a store can rely on it. A regression test uses a clock with nanoseconds.
+
+All times are UTC: the store sets its sessions' `time_zone` to `'+00:00'`, writes `Instant`s as UTC, and compares
+with `UTC_TIMESTAMP(3)`, never `NOW()` in the server's zone.
+
+## Store hooks (flower-persistence-mysql)
+
+```java
+/** Ownership checks in the store's transactions. All writes go through tx. Must not block. Must be re-runnable:
+ *  a transaction that rolls back is retried from the start, hooks included. */
+public interface FlowStoreHook<R> {
+  /** In a write's transaction, before the store writes flower_flow (after inserting it, for a create). Fails the
+   *  write by failing the future; the transaction then rolls back. Returns what the write acquired, if anything. */
+  Future<R> inTransaction(SqlConnection tx, HookedWrite write);
+
+  /** The write committed. E.g. publish the acquired token to write.write().execution(). */
+  default void committed(HookedWrite write, @Nullable R acquired) {}
+
+  /** The write didn't commit: rolled back (outcomeUnknown false), or its commit wasn't acknowledged
+   *  (outcomeUnknown true). acquired: what inTransaction returned, if it completed: tentative, since it's real only
+   *  if the transaction committed. Recovery may verify and release exactly that, never something read back. */
+  default void notCommitted(HookedWrite write, @Nullable R acquired, Throwable error, boolean outcomeUnknown) {}
+}
+
+/** A FlowWrite, with what the store knows about it. */
+public record HookedWrite(FlowWrite write, long flowKey, Kind kind) {
+  public enum Kind { CREATE, UPDATE, FINAL }
+}
+```
+
+- `CREATE`: the first write (`expectedVersion` 0): the row was just inserted.
+- `UPDATE`: a RUNNING record written over a RUNNING one.
+- `FINAL`: the write makes the record FINISHED or FAILED, whether by `save` or `fail`. A first write can be final
+  too: a Flow whose `BEFORE_FLOW` state can't be serialized fails, and its `FLOW_EXCEPTION` write is `fail` at
+  version 0. Then the kind is `FINAL` with `expectedVersion` 0, and no resource exists.
+
+The default hook does nothing. Without flower-cluster, only versions protect records, which is enough for one
+process.
+
+## Transactions
+
+Row locks are taken in this order. It's F-Locker's actual order (`lockResource` reads its lock row in share
+mode, through `requireLock` and the foreign key, before locking resource rows), with the other modules' tables
+placed around it:
+
+| Transaction | Order |
+|---|---|
+| Create | `flower_flow` (new row) → `ephemeral_node` → `flocker_lock` (share) → `flocker_resource` (new row) |
+| Pick-up | `ephemeral_node` → `flocker_lock` (share) → `flocker_resource` → `flower_flow` |
+| Save, final write | `flocker_resource` → `flower_flow` |
+| Release | `flocker_resource` |
+| Ephemra delete hook | `ephemeral_node` (Ephemra's) → `cluster_executor_node` → `flocker_resource` (`unlockAll`) → `flocker_lock` (`deleteLock`) |
+| Ephemra loss hook | `cluster_executor_node` → `flocker_resource` (`unlockAll`) → `flocker_lock` (`deleteLock`); Ephemra doesn't lock the node row first |
+
+The delete hook takes `flocker_lock` after `flocker_resource`, the opposite of `lockResource`. They can't
+deadlock over it: a lock row belongs to one process, whose acquiring transactions all lock its `ephemeral_node`
+row first, and so does Ephemra's delete of that node; so they're serialized before reaching it. The loss hook has
+no such guard: it runs on the process itself, without the node row, and can deadlock with an acquisition of the
+same process still in flight (which holds `flocker_lock` in share mode and wants a resource row; the hook holds
+resource rows and wants `flocker_lock` exclusively). The process stops starting acquisitions when it learns of the
+loss, before the hook runs, which leaves only ones already in flight; if one deadlocks with the hook, InnoDB rolls
+one of them back. The loss hook isn't retried by Ephemra: it's best effort, and the delete hook, serialized by the
+node row, is what guarantees the cleanup. Create's first
+row is new, invisible to every other transaction until commit, so nothing can wait for it. Deadlocks the
+analysis misses (e.g. InnoDB gap locks on `idx_resource_lock`) are a rolled-back transaction like a Galera
+conflict: bounded retries handle both (see [Failures](#failures)).
+
+In every case below, "fails" means the hook's future fails, the transaction rolls back, and the store's future
+fails; `PersistenceProfile` then marks the execution not savable, and the Flow fails with
+`FlowPersistenceException`, as now.
+
+### Create (the first write)
+
+Store:
+1. `INSERT INTO flower_flow (...)` with `version = 1`; a duplicate `flow_id` fails (another execution created it).
+2. `hook.inTransaction(tx, CREATE)`. flower-cluster, holding its process's `nodeId` and `lockId`, and having
+   reserved the Flow (see [Reservations](#reservations)) before the transaction started:
+   1. Ephemra `fence(tx, nodeId)`. It returns `false` for a missing node, rather than failing: the hook turns
+      `false` into a failed future, so the transaction rolls back. This is what makes acquiring ownership safe
+      against a concurrent eviction: Ephemra's delete transaction locks the same row.
+   2. F-Locker `createResource(tx, flowKey, parents)`; `parents` is empty until child Flows.
+   3. F-Locker `lockResource(tx, flowKey, lockId)`, which returns the resources it locked (here just this one),
+      with their new `ownershipGeneration`.
+   4. Returns the token (flowKey, lockId, generation).
+3. Commit; then `hook.committed(write, token)`: flower-cluster publishes the token to the execution's context.
+   Until then the context has no token, and the next write can't happen before this one completes, since saves
+   are sequential within a Flow.
+
+A `FINAL` first write (`fail` at version 0) inserts the row as FAILED and fences the node, but creates no
+resource: there's nothing left to own.
+
+### Save (UPDATE)
+
+Store: reads `flow_key` by `flow_id` (immutable, so a plain read is enough; cacheable), then:
+1. `hook.inTransaction(tx, UPDATE)`: F-Locker `fence(tx, flowKey, lockId, generation)` with the context's token.
+   It fails with `OwnershipLostException` if the Flow was released or acquired again since, by anyone.
+2. `UPDATE flower_flow SET ... WHERE flow_key = ? AND version = ? AND status = 'RUNNING'`; 0 rows fails.
+3. Commit.
+
+No Ephemra fence: if this process's node was deleted, its delete hook already ran `unlockAll`, which changed the
+generation, and F-Locker's fence catches that. Fencing only F-Locker keeps saves off the `ephemeral_node` row, which
+heartbeats write constantly; on Galera, every shared row is a certification conflict waiting to happen.
+
+What this guarantees is database ownership, not local liveness. The process's Ephemra instance can expire
+locally (no heartbeat within its lease) some time before voters delete its node and release its Flows; in
+between, its executions can still commit fenced saves. That's safe: until the release commits, the database
+still says they own the Flows, and ownership only moves in a transaction that changes the generation. What the
+executor must do is stop initiating work when it learns of the loss: no new pick-ups or creates (the Ephemra fence
+would refuse them anyway once the node is deleted), and its running executions stop at their next save or when
+the release reaches them.
+
+### Final write
+
+As Save, with `kind = FINAL`; the hook calls F-Locker's generation-aware `deleteResource(tx, flowKey, lockId,
+generation)` instead of `fence` (it checks the same token). The record stays, FINISHED or FAILED, for
+`FlowStore.get`; the ownership is gone with the resource. Purging final records is a separate retention task.
+With child Flows (H6), a parent's resource can't be deleted while children exist (F-Locker deletes only leaves):
+that's for the H6 design.
+
+### Pick-up
+
+flower-cluster, outside the store; it's the one query across modules.
+1. Candidates, without locking (a stale read is fine, step 2 rechecks): RUNNING Flows of the FlowTypes this
+   executor runs, due (`execute_at IS NULL OR execute_at <= UTC_TIMESTAMP(3)`), whose resource has no lock:
+   ```sql
+   SELECT f.flow_key, f.flow_id FROM flower_flow f JOIN flocker_resource r ON r.resource_id = f.flow_key
+   WHERE f.status = 'RUNNING' AND f.flow_type_name IN (...)
+     AND (f.execute_at IS NULL OR f.execute_at <= UTC_TIMESTAMP(3)) AND r.lock_id IS NULL
+   ORDER BY f.execute_at LIMIT ?
+   ```
+2. Per candidate: reserve the Flow ([Reservations](#reservations)), skipping it if it's reserved already; then one
+   transaction: Ephemra
+   `fence(tx, nodeId)`, failing the transaction on `false`; F-Locker `lockResource(tx, flowKey, lockId)` (fails if
+   someone else locked it since), keeping its generation as the tentative token; read the `flower_flow` row
+   (`FOR UPDATE`) and check it's still RUNNING. Commit. An unknown outcome is recovered as below, with the
+   tentative token.
+3. Build `StoredFlow` from the row, and `FlowerPersistence.resume(stored, context)` with a context holding the
+   token. If resume throws `FlowResumeException`, release the Flow ([Release](#release)) and report it: a Flow
+   that can't be resumed here shouldn't be retried in a loop (a later design decides whether it's quarantined).
+
+Executor loss during pick-up: if this process's node is deleted before step 2 commits, either the fence finds no
+row (the delete committed first), or Ephemra's delete waits for or certifies against step 2's write to the node
+row; if step 2 commits first, the delete hook's `unlockAll` then releases what it acquired. Either way nothing
+stays owned by a dead process.
+
+### Release
+
+A release always names one exact token, (flowKey, lockId, generation), the one an execution held or a
+transaction tentatively acquired; never a generation read back from the database. One transaction: F-Locker
+`fence(tx, flowKey, lockId, generation)`, then `unlockResource(tx, flowKey, lockId)`. The fence makes the unlock
+conditional on that generation: `unlockResource` alone checks only the lock, which every execution of this
+process shares, so it could release a newer execution's ownership. If the fence fails (`OwnershipLostException`),
+the token is no longer current: someone else, possibly a newer execution of this process, owns the Flow, or
+nobody does; either way there's nothing to release, and the release succeeds as a no-op.
+
+Releases happen when an execution's context ends without a final record (it failed to save, couldn't be resumed,
+or the executor is shutting down), and in recovery from unknown outcomes.
+
+### Executor process loss
+
+- **Insert hook** (Ephemra `StoreInsertHook`, in the node's insert transaction): F-Locker `createLock(tx)`, insert
+  `cluster_executor_node (nodeId, lockId)`.
+- **Delete hook** (Ephemra `StoreDeleteHook`; Ephemra runs it before deleting the node's marks and row, in one
+  transaction, see `MySqlEphemraStore.delete`):
+  1. Read the node's `lock_id` from `cluster_executor_node` (`FOR UPDATE`). No row: the loss hook already did
+     the cleanup, and the delete hook succeeds doing nothing.
+  2. F-Locker `unlockAll(tx, lockId)`: every Flow the process owned becomes available, with new generations, so
+     the process's executions, if it's still running somewhere (a zombie), can't write them again.
+  3. Delete the `cluster_executor_node` row.
+  4. F-Locker `deleteLock(tx, lockId)`.
+  5. Return; Ephemra deletes the node.
+- **Loss hook** (Ephemra `StoreLossHook`, on the process that lost its node): the same steps, best effort. It's
+  what makes a graceful shutdown release Flows right away; the delete hook is what guarantees it. Both can run for
+  the same node, in either order or concurrently: whichever reads the mapping row first (`FOR UPDATE`) does the
+  cleanup, and the other finds no row and succeeds. Each step tolerates the work being done already.
+
+## Failures
+
+### Galera certification conflicts and deadlocks
+
+Both surface as error 1213 on a statement or at commit, and mean a known rollback: nothing was written. The
+store retries the whole transaction, hooks included, with a bounded number of attempts and jittered backoff;
+that's why hooks must be re-runnable and touch nothing outside `tx`. Pick-up and the Ephemra hooks retry the
+same way, except Ephemra's hooks: a failed delete is attempted again by a later sweep, and the loss hook isn't
+retried, which is fine since it's best effort. The expected conflicts are:
+
+- a save and a pick-up or release of the same Flow: they both write its `flocker_resource` row;
+- a create or pick-up and a heartbeat: they both write `ephemeral_node`. Retrying is correct; these are frequent
+  enough that only acquiring transactions fence the node.
+
+### Reservations
+
+F-Locker's generations can repeat: a rolled-back acquisition's generation is the one the next acquisition gets
+(F-Locker README, "Ownership and fencing"). So a token alone doesn't identify one acquisition: an acquisition with
+an unknown outcome that actually rolled back has the same token as a later acquisition by the same lock, and a
+recovery that released "its" token would release that later acquisition:
+
+| Event | Generation |
+|---|---:|
+| The Flow's resource is unlocked | 10 |
+| Execution A's pick-up tentatively acquires it; the commit's outcome is unknown | (11) |
+| It actually rolled back | 10 |
+| Execution B, same process, same lock, acquires it | 11 |
+| A's recovery releases (flowKey, lock, 11) | B's ownership is gone |
+
+Other processes can't produce this: they have other locks, so their tokens never match. Within a process, each
+process keeps a **reservation** per Flow, keyed by `flow_id` (known before a create's insert, and read by pick-up
+with the candidate):
+
+- **Exclusive.** At most one reservation per Flow. Every acquisition (create, pick-up) takes it before its
+  transaction starts; if it's taken, the acquisition doesn't start.
+- **Held until settled.** States: `PENDING` (acquisition in flight), `UNCERTAIN` (outcome unknown, recovery in
+  progress, through its retries), `LIVE` (held by an execution, with its token). It's removed only when the
+  acquisition is settled: rolled back known, recovered (released, or found not committed), or the execution's
+  context ended and its release, if any, completed.
+- **Atomic transitions**, under the registry's lock: `PENDING` → `LIVE` together with publishing the token to the
+  context, so there's no moment when the Flow is owned but neither pending nor live.
+
+With reservations, while A's outcome is uncertain, no other execution of the process can acquire the Flow, so a
+matching fence in A's recovery can only mean A's acquisition committed. Tests (flower-cluster): an unknown outcome
+that committed, and one that rolled back followed by an attempted reacquisition by the same lock, which must wait
+until A's recovery settles, and must not lose its ownership to it.
+
+### Unknown commit outcomes
+
+A commit whose acknowledgement is lost may or may not have committed. The store calls
+`notCommitted(write, acquired, error, outcomeUnknown = true)` and fails the write; the execution stops, as for any
+failed save. Its reservation becomes `UNCERTAIN`.
+
+Recovery uses only tokens the execution itself held or tentatively acquired:
+
+- **Create or pick-up:** `acquired` is the tentative token, the generation `lockResource` returned inside the
+  transaction. Recovery releases exactly it ([Release](#release)). Since the reservation kept the process's other
+  executions away, the fence matches only if this acquisition committed; other processes' locks never match. It
+  never reads the current generation back: that would be the FlowId lookup this design exists to avoid.
+- **Save or final write:** the execution's token is known, and unchanged by the write. Release it. If the final
+  write committed, the resource is gone and the release is a no-op; otherwise the Flow becomes available, and
+  whoever picks it up resumes from whatever committed. That's flower-persistence's at-least-once model: work
+  since the last committed checkpoint is repeated.
+
+Release itself can have an unknown outcome; it's retried, with the same token, until its outcome is known (a
+release that committed makes the retry's fence fail, a no-op). Only then is the reservation removed.
+
+### Sweep
+
+A periodic task in each process releases Flows that its lock holds but that have no reservation: releases that
+failed for good (e.g. the database was unreachable until the retries gave up), and process-local bookkeeping lost
+to bugs. A missed end of an execution isn't one of them: its reservation stays `LIVE`, which is why every
+execution with ownership is started or resumed through `FlowerPersistence`, whose `FlowFuture` backstop ends it
+([Ending](#ending)).
+
+The sweep reads the resources held by its lock, with their `flow_id` (joined from `flower_flow`) and generation,
+and only **then** checks the registry. Any acquisition that could have produced a row it read took its
+reservation before that row existed, so the check sees it, pending, uncertain or live. For a row without a
+reservation, the sweep takes the reservation itself (`PENDING`, so no acquisition starts meanwhile), releases with
+exactly the generation it read, and removes the reservation once the release's outcome is known. If anything
+changed since the read, the fence fails and the release is a no-op. That's not the borrowing recovery must avoid:
+no execution of this process holds or is acquiring that Flow, so the generation read can only be an orphan's.
+
+## Changes, by module
+
+| Module | Change |
+|---|---|
+| flower-persistence | `ExecutionContext` (exactly-once `end`), `ExecutionContextFactory` (in `PersistenceDependencies`, default `none()`); `FlowWrite` / `FlowFail`, `FlowSave.execution`; `FlowStore.fail(FlowFail)`; `start(flow, ExecutionContext)` and `resume(StoredFlow, ExecutionContext)`, ending the context on refusal and on `FlowFuture` completion, recording a failure whose `FLOW_EXCEPTION` save was skipped; `PersistenceProfile` takes the context on the first write (or asks the factory), carries it, records acknowledged writes in it; `executeAt` rounded up to milliseconds |
+| flower-persistence-mysql | `MySqlFlowStore` (save, fail, get, listRunning), `FlowStoreTables`, schema, `FlowStoreHook`, transaction retry on 1213, unknown-outcome reporting |
+| flower-cluster | `ClusterTables`, `cluster_executor_node`, Ephemra insert / delete / loss hooks, the store hook, pick-up, release, recovery of unknown outcomes, per-Flow reservations and the sweep, a start method calling `FlowerPersistence.start`, a factory refusing unmanaged starts |
+| Flower | `FlowFuture.getFuture()` and `@FlowRepo` lookups return defensive copies of the completion future; the engine's registry of active Flows keeps the original |
+| Ephemra, F-Locker | none |
+
+Implementation order: Flower's defensive copies (a fix in its own right); flower-persistence's context change
+(with in-memory tests); then flower-persistence-mysql
+with the no-op hook (database tests like F-Locker's, on MySQL, MariaDB and Galera); then flower-cluster.
+
+## Open questions
+
+1. **Routing and capacity:** which FlowTypes an executor picks up (the `IN (...)` above is its registered
+   FlowTypes for now), how many Flows it runs at once, and in what order.
+2. **Flows that can't be resumed anywhere** (`FlowResumeException`): quarantine them (a status, or a column), so
+   pick-up doesn't retry them forever?
+3. **Child Flows (H6):** `parent_flow_key` and F-Locker parenthood are reserved for it; final writes of parents
+   with live children need a rule.
