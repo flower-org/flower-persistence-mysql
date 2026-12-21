@@ -1,6 +1,6 @@
 # flower-persistence-mysql and flower-cluster: data model and transactions - Design
 
-Status: draft, for review before implementation.
+Status: approved. flower-persistence and flower-persistence-mysql are implemented; flower-cluster is next.
 
 Three modules own tables in one MySQL / MariaDB / Galera database, and flower-cluster joins them:
 
@@ -216,8 +216,10 @@ On completion:
 
 1. If the execution failed, no final record was written (`finalRecordWritten` is false), a record exists
    (`storeVersion` > 0: resumed, or a write was acknowledged), and the failure isn't a persistence failure
-   (`FlowPersistenceException.isCause(error)` is false; one means "continue elsewhere"), then the Flow failed but
-   its failure wasn't recorded: `PersistenceProfile`'s `FLOW_EXCEPTION` finalizer was skipped, or never reached.
+   (`FlowPersistenceException.isCause(error)` is false; one means "continue elsewhere"), nor a scheduling failure
+   (`FlowSchedulingException`, the engine's scheduler refused it, e.g. shutting down; see [Shutdown](#shutdown)),
+   then the Flow failed but its failure wasn't recorded: `PersistenceProfile`'s `FLOW_EXCEPTION` finalizer was
+   skipped, or never reached.
    flower-persistence writes it then: `fail(FlowFail(expectedVersion = storeVersion, ...))`, through the store,
    fenced like any write. Without it, a resumed execution that fails before its first save would only be
    released, and picked up to fail the same way again, forever. If this write fails, the record stays RUNNING,
@@ -232,12 +234,18 @@ as FAILED.
 
 A context ends exactly once, and only after its execution's last write. Two executions never share a context: a
 context is created per execution, and only ever reaches writes through that execution's `PersistenceProfile`
-state. Executions started with plain `runFlow` (standalone only) are never ended: their
-`none()` contexts have nothing to release. Their bookkeeping is still per execution, since every context is.
-Standalone executions started or resumed through `FlowerPersistence` (e.g. `resume(StoredFlow)`, with `none()`) do
-get the backstop and the fallback failure write. Test: two concurrent standalone resumes, one finishing normally
-while the other's `PersistenceProfile` `FLOW_EXCEPTION` finalizer is skipped; the second still gets its fallback
-failure write.
+state. A context is claimed (atomically) by the first execution it's given to: `start` or `resume` refuses one
+claimed before, with `IllegalArgumentException`, before anything runs and without ending it, since it belongs
+to the execution that claimed it. A context a factory returns twice is refused the same way, at the second
+execution's first write. A `start` refused after claiming its context (the Flow object is being started already)
+ends that context, since nothing else would. Tests: resuming a Flow again with the context of its running
+execution is refused, and the context still ends only when that execution does; a refused `start` ends its own
+context and leaves the first one alone. Executions started with plain `runFlow` (standalone only) are never
+ended: their `none()` contexts have nothing to release. Their bookkeeping is still per execution, since every
+context is. Standalone executions started or resumed through `FlowerPersistence` (e.g. `resume(StoredFlow)`, with
+`none()`) do get the backstop and the fallback failure write. Test: two concurrent standalone resumes, one
+finishing normally while the other's `PersistenceProfile` `FLOW_EXCEPTION` finalizer is skipped; the second still
+gets its fallback failure write.
 
 ### Due times
 
@@ -249,8 +257,9 @@ millisecond, so losing precision can't make a Transition run early (clock skew b
 and is a separate matter). `FlowSave` and `StoredFlow` reject an `executeAt` with
 sub-millisecond precision, so a store can rely on it. A regression test uses a clock with nanoseconds.
 
-All times are UTC: the store sets its sessions' `time_zone` to `'+00:00'`, writes `Instant`s as UTC, and compares
-with `UTC_TIMESTAMP(3)`, never `NOW()` in the server's zone.
+All times are UTC, independent of the server's and the session's `time_zone`: the store writes `Instant`s as UTC
+`DATETIME(3)` values (no `TIMESTAMP` columns, which the session's zone would convert), stamps `created_at` /
+`updated_at` with `UTC_TIMESTAMP(3)`, and pick-up compares with `UTC_TIMESTAMP(3)`, never `NOW()`.
 
 ## Store hooks (flower-persistence-mysql)
 
@@ -267,7 +276,10 @@ public interface FlowStoreHook<R> {
 
   /** The write didn't commit: rolled back (outcomeUnknown false), or its commit wasn't acknowledged
    *  (outcomeUnknown true). acquired: what inTransaction returned, if it completed: tentative, since it's real only
-   *  if the transaction committed. Recovery may verify and release exactly that, never something read back. */
+   *  if the transaction committed. Recovery may verify and release exactly that, never something read back.
+   *  Called only if inTransaction ran in the write's last attempt: not for attempts that roll back on a conflict
+   *  and are retried (nothing they acquired is real), nor for writes refused before the hook (a stale version, a
+   *  duplicate create). */
   default void notCommitted(HookedWrite write, @Nullable R acquired, Throwable error, boolean outcomeUnknown) {}
 }
 
@@ -285,6 +297,19 @@ public record HookedWrite(FlowWrite write, long flowKey, Kind kind) {
 
 The default hook does nothing. Without flower-cluster, only versions protect records, which is enough for one
 process.
+
+A hook's failures must propagate: as soon as one of its statements fails, its future fails. When a statement
+fails, the server may have rolled back the whole transaction (a deadlock does), and later statements would run
+outside it, each committing on its own. So a hook never recovers from a failed statement and carries on, and never
+begins, commits or rolls back transactions, or uses savepoints. As a guard, the store sets a savepoint before the
+hook and releases it after: if the transaction was rolled back meanwhile, the release fails (error 1305), and so
+does the write, rather than the store's update committing on its own. That guards the store's statements only, not
+further ones a misbehaving hook ran. Regression test: two saves whose hooks deadlock, the loser's hook recovering
+from 1213; the loser fails, its record and its hook's writes stay as they were, and the winner commits.
+
+FlowIds that differ only in trailing spaces compare equal under `ascii_bin` (a PAD SPACE collation), so the store
+refuses FlowIds ending in a space, and FlowType names too (`utf8mb4_bin` is PAD SPACE as well): `"id "` would
+otherwise read, and write, the Flow `"id"`.
 
 ## Transactions
 
@@ -340,7 +365,8 @@ resource: there's nothing left to own.
 
 ### Save (UPDATE)
 
-Store: reads `flow_key` by `flow_id` (immutable, so a plain read is enough; cacheable), then:
+Store: reads `flow_key` by `flow_id` (immutable, so a plain read is enough; cacheable), with the version and
+status, and refuses a write that's stale already, before running the hook. Then:
 1. `hook.inTransaction(tx, UPDATE)`: F-Locker `fence(tx, flowKey, lockId, generation)` with the context's token.
    It fails with `OwnershipLostException` if the Flow was released or acquired again since, by anyone.
 2. `UPDATE flower_flow SET ... WHERE flow_key = ? AND version = ? AND status = 'RUNNING'`; 0 rows fails.
@@ -404,6 +430,77 @@ nobody does; either way there's nothing to release, and the release succeeds as 
 
 Releases happen when an execution's context ends without a final record (it failed to save, couldn't be resumed,
 or the executor is shutting down), and in recovery from unknown outcomes.
+
+### Shutdown
+
+Stopping the engine's scheduler doesn't end every execution. A delayed Transition waits on a task in the
+scheduler, and `shutdownNow()` drops such tasks without running them. The execution's completion future then
+never completes, so its context never ends, and its reservation stays LIVE, which the sweep never releases.
+(Flows that are still running when the scheduler refuses their next task fail with Flower's
+`FlowSchedulingException`. As with `FlowPersistenceException`, that failure isn't recorded, and the record stays
+RUNNING.)
+
+Stopping the scheduler doesn't stop the store, either. A store write runs as a database transaction, and the
+transaction, its commit and its completion callback all outlive the scheduler. So when the scheduler has
+terminated, a Flow's first write can still be in flight. That write is the acquisition that creates the Flow, so
+its reservation is PENDING and has no token yet. If the write commits, the token is published only afterwards, to
+a context that then ends. Writes by LIVE executions can still be in flight too. A pick-up, or its recovery, can be
+PENDING or UNCERTAIN as well.
+
+So flower-cluster doesn't rely on completion during shutdown. Its reservation registry ([Reservations](#reservations))
+already tracks every acquisition and every live execution of the process. On shutdown it **closes** the
+registry, and then **drains** it, with the database still available:
+
+1. **Close.** Under the registry's lock, it marks the registry closing. From then on:
+   - no new reservation is taken, so pick-up and new starts are refused;
+   - a PENDING acquisition that commits doesn't become LIVE. Under the same lock, its token is published to the
+     reservation, which is marked for release, and no work starts from it: a pick-up doesn't resume the Flow. A
+     create belongs to an execution that's already running; its later writes fail the fence once the token is
+     released, and fail with `FlowPersistenceException`, which isn't recorded.
+2. **Stop the engine's scheduler** and wait for it to terminate. After that, no execution starts a new write, but
+   writes already submitted to the store may still complete.
+3. **Drain**, until the registry is empty or a deadline passes:
+   - **PENDING:** wait until the acquisition settles. If it committed, release it (step 1). If it rolled back,
+     drop the reservation. If the outcome is unknown, it becomes UNCERTAIN.
+   - **UNCERTAIN:** let recovery finish ([Unknown commit outcomes](#unknown-commit-outcomes)), so it releases a
+     committed acquisition or finds that it didn't commit.
+   - **LIVE, with a context that hasn't ended:** release the context's exact token ([Release](#release)) and drop
+     the reservation, as if the context had ended without a final record. A write still in flight either commits
+     before the release, or is fenced out by it. Either way the Flow is resumed elsewhere from its last committed
+     record. If the context ends later, its own release finds the token gone, and does nothing.
+4. **Close the Ephemra node** (`EphemeralNode.close()`) and wait for its future, which completes after the
+   listener's wrap-up and the loss hook. flower-cluster uses Ephemra's default wrap-up policy, `KEEP_WAITING`:
+   with `CONTINUE`, `close()` can complete while the loss hook is still running, and step 5 would close the
+   database under it. On the closing node, the loss hook runs F-Locker's `unlockAll` on the
+   process's lock (see [Executor process loss](#executor-process-loss)), which releases anything the drain
+   couldn't settle before its deadline, e.g. because the database was unavailable: committed acquisitions whose
+   outcome is still unknown, and LIVE tokens whose release failed. Recovery's guarantee for an UNCERTAIN
+   acquisition passes to `unlockAll`. That's safe: the lock is gone, so this process can't acquire anything
+   again, and the repeated generation that reservations guard against ([Reservations](#reservations)) can't
+   happen.
+5. **Close the shared database resources**: the store's connection pool and executor, and Ephemra's, if it
+   shares them. Steps 3 and 4 both need the database, so nothing is closed before the node's close has
+   completed.
+
+The loss hook is best effort: it's bounded by Ephemra's `wrapUpTimeout`, and fails if the database is
+unreachable, which is often why an instance is lost. `close()` doesn't delete the node's row: it's left for the
+voting nodes, whose delete hook runs the same cleanup and is what guarantees it. So if the drain and the loss
+hook both fail, the process's remaining ownership stays in place, and its Flows can't be picked up by other
+executors, until the voters notice the node has expired and delete it. That takes a working voter quorum; without
+one, the Flows wait for it. No Flow is lost: its record stays RUNNING, and it's resumed once released.
+
+Step 4's cleanup alone would free the Flows, if the database is reachable. Steps 1 to 3 free them right away,
+clear the reservations without the sweep, and make sure that no token published late starts any work.
+
+Regression tests (flower-cluster):
+- Resume a Flow with a delayed Transition, then shut down during the delay. The reservation is released, the
+  record stays RUNNING, and another executor picks the Flow up.
+- Start a Flow whose first write (the create) is held back at the store, and shut down while it's pending. Then
+  let it commit. The token is released, the Flow doesn't continue, and the drain waits for it.
+- Shut down while a pick-up's commit outcome is unknown. Recovery settles it before the node is closed.
+- Shut down with the database unavailable, so the drain hits its deadline and the loss hook fails. The Flows
+  stay owned until the voters delete the node; then another executor picks them up.
+- The database resources are closed only after the node's close has completed (its loss hook ran with them).
 
 ### Executor process loss
 
@@ -490,6 +587,13 @@ Recovery uses only tokens the execution itself held or tentatively acquired:
 Release itself can have an unknown outcome; it's retried, with the same token, until its outcome is known (a
 release that committed makes the retry's fence fail, a no-op). Only then is the reservation removed.
 
+What bounds a commit whose acknowledgement is lost while the connection stays open is the connection's idle timeout
+(`MySQLConnectOptions.setIdleTimeout`), which deployments must configure: the connection closes, and the write fails
+with `CommitOutcomeUnknownException`. The store deliberately has no timer of its own: failing the future while the
+transaction may still be alive would let recovery start under it. The idle timeout must be longer than the
+server's `innodb_lock_wait_timeout`, since it also ends a statement waiting for a row lock. Pool acquisition is
+bounded with `PoolOptions`' `setConnectionTimeout` and `setMaxWaitQueueSize`.
+
 ### Sweep
 
 A periodic task in each process releases Flows that its lock holds but that have no reservation: releases that
@@ -510,10 +614,10 @@ no execution of this process holds or is acquiring that Flow, so the generation 
 
 | Module | Change |
 |---|---|
-| flower-persistence | `ExecutionContext` (exactly-once `end`), `ExecutionContextFactory` (in `PersistenceDependencies`, default `none()`); `FlowWrite` / `FlowFail`, `FlowSave.execution`; `FlowStore.fail(FlowFail)`; `start(flow, ExecutionContext)` and `resume(StoredFlow, ExecutionContext)`, ending the context on refusal and on `FlowFuture` completion, recording a failure whose `FLOW_EXCEPTION` save was skipped; `PersistenceProfile` takes the context on the first write (or asks the factory), carries it, records acknowledged writes in it; `executeAt` rounded up to milliseconds |
+| flower-persistence | `ExecutionContext` (exactly-once `end`), `ExecutionContextFactory` (in `PersistenceDependencies`, default `none()`); `FlowWrite` / `FlowFail`, `FlowSave.execution`; `FlowStore.fail(FlowFail)`; `start(flow, ExecutionContext)` and `resume(StoredFlow, ExecutionContext)`, ending the context on refusal and on `FlowFuture` completion, recording a failure whose `FLOW_EXCEPTION` save was skipped (not persistence or scheduling failures); contexts claimed once, a reused one refused without ending it; `PersistenceProfile` takes the context on the first write (or asks the factory), carries it, records acknowledged writes in it; `executeAt` rounded up to milliseconds |
 | flower-persistence-mysql | `MySqlFlowStore` (save, fail, get, listRunning), `FlowStoreTables`, schema, `FlowStoreHook`, transaction retry on 1213, unknown-outcome reporting |
-| flower-cluster | `ClusterTables`, `cluster_executor_node`, Ephemra insert / delete / loss hooks, the store hook, pick-up, release, recovery of unknown outcomes, per-Flow reservations and the sweep, a start method calling `FlowerPersistence.start`, a factory refusing unmanaged starts |
-| Flower | `FlowFuture.getFuture()` and `@FlowRepo` lookups return defensive copies of the completion future; the engine's registry of active Flows keeps the original |
+| flower-cluster | `ClusterTables`, `cluster_executor_node`, Ephemra insert / delete / loss hooks, the store hook, pick-up, release, recovery of unknown outcomes, per-Flow reservations and the sweep, a start method calling `FlowerPersistence.start`, a factory refusing unmanaged starts, shutdown closing and draining the reservations, then closing the Ephemra node before the database resources ([Shutdown](#shutdown)) |
+| Flower | `FlowFuture.getFuture()` and `@FlowRepo` lookups return defensive copies of the completion future; the engine's registry of active Flows keeps the original. `FlowSchedulingException`: the engine's scheduler refusing a task fails the Flow with it (never left hanging), so it's told apart from the Flow's own `RejectedExecutionException` |
 | Ephemra, F-Locker | none |
 
 Implementation order: Flower's defensive copies (a fix in its own right); flower-persistence's context change

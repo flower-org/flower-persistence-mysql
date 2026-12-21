@@ -1,0 +1,20 @@
+# Build
+build/
+out/
+
+# Gradle
+gradlew
+gradle
+gradle*
+.gradle/
+.gradle
+.gradletasknamecache
+
+# IDE
+*.iml
+.idea/
+
+# OS
+.DS_Store
+
+generated

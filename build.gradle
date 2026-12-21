@@ -1,0 +1,54 @@
+plugins {
+    id 'java-library'
+    id "net.ltgt.errorprone" version "3.0.1"
+}
+
+sourceCompatibility = '17'
+targetCompatibility = '17'
+
+tasks.withType(JavaCompile) {
+    options.encoding = 'UTF-8'
+    options.compilerArgs << '-parameters'
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    // MySqlFlowStore implements FlowStore; hooks take Vert.x connections and futures
+    api project(':flower-persistence')
+    api 'io.vertx:vertx-mysql-client:4.5.38'
+    api 'io.vertx:vertx-sql-client:4.5.38'
+    api 'io.vertx:vertx-core:4.5.38'
+
+    implementation 'com.google.code.findbugs:jsr305:3.0.2'
+
+    testImplementation 'org.junit.jupiter:junit-jupiter-api:5.9.1'
+    testRuntimeOnly 'org.junit.jupiter:junit-jupiter-engine:5.9.1'
+
+    annotationProcessor "com.uber.nullaway:nullaway:0.10.26"
+    errorprone "com.google.errorprone:error_prone_core:2.10.0"
+    errorproneJavac "com.google.errorprone:javac:9+181-r4173-1"
+}
+
+test {
+    useJUnitPlatform()
+    // The database tests (MySqlFlowStoreIT) run only when FLOWER_MYSQL_HOST is set
+}
+
+import net.ltgt.gradle.errorprone.CheckSeverity
+
+tasks.withType(JavaCompile) {
+    // remove the if condition if you want to run NullAway on test code
+    if (!name.toLowerCase().contains("test")) {
+        options.errorprone {
+            check("NullAway", CheckSeverity.ERROR)
+            option("NullAway:AnnotatedPackages", "com.flower")
+        }
+    } else {
+        options.errorprone {
+            check("DoNotMock", CheckSeverity.WARN)
+        }
+    }
+}
