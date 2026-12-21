@@ -615,14 +615,69 @@ no execution of this process holds or is acquiring that Flow, so the generation 
 | Module | Change |
 |---|---|
 | flower-persistence | `ExecutionContext` (exactly-once `end`), `ExecutionContextFactory` (in `PersistenceDependencies`, default `none()`); `FlowWrite` / `FlowFail`, `FlowSave.execution`; `FlowStore.fail(FlowFail)`; `start(flow, ExecutionContext)` and `resume(StoredFlow, ExecutionContext)`, ending the context on refusal and on `FlowFuture` completion, recording a failure whose `FLOW_EXCEPTION` save was skipped (not persistence or scheduling failures); contexts claimed once, a reused one refused without ending it; `PersistenceProfile` takes the context on the first write (or asks the factory), carries it, records acknowledged writes in it; `executeAt` rounded up to milliseconds |
-| flower-persistence-mysql | `MySqlFlowStore` (save, fail, get, listRunning), `FlowStoreTables`, schema, `FlowStoreHook`, transaction retry on 1213, unknown-outcome reporting |
+| flower-persistence-mysql | `MySqlFlowStore` (save, fail, get, listRunning, `getForUpdate` in a caller's transaction), `FlowStoreTables`, schema, `FlowStoreHook`, transaction retry on 1213, unknown-outcome reporting |
 | flower-cluster | `ClusterTables`, `cluster_executor_node`, Ephemra insert / delete / loss hooks, the store hook, pick-up, release, recovery of unknown outcomes, per-Flow reservations and the sweep, a start method calling `FlowerPersistence.start`, a factory refusing unmanaged starts, shutdown closing and draining the reservations, then closing the Ephemra node before the database resources ([Shutdown](#shutdown)) |
-| Flower | `FlowFuture.getFuture()` and `@FlowRepo` lookups return defensive copies of the completion future; the engine's registry of active Flows keeps the original. `FlowSchedulingException`: the engine's scheduler refusing a task fails the Flow with it (never left hanging), so it's told apart from the Flow's own `RejectedExecutionException` |
+| Flower | `FlowAlreadyRunningException` (an `IllegalArgumentException`) for resuming a FlowId that's running. `FlowFuture.getFuture()` and `@FlowRepo` lookups return defensive copies of the completion future; the engine's registry of active Flows keeps the original. `FlowSchedulingException`: the engine's scheduler refusing a task fails the Flow with it (never left hanging), so it's told apart from the Flow's own `RejectedExecutionException` |
 | Ephemra, F-Locker | none |
 
 Implementation order: Flower's defensive copies (a fix in its own right); flower-persistence's context change
 (with in-memory tests); then flower-persistence-mysql
 with the no-op hook (database tests like F-Locker's, on MySQL, MariaDB and Galera); then flower-cluster.
+
+## Implementation notes (flower-cluster)
+
+How flower-cluster implements the above, where the design left it open:
+
+- **Engines.** `ClusterExecutor` owns the application's Flower engine, on a scheduler it creates, so shutdown can
+  stop it and wait for it to terminate (`awaitTermination`) without a change to Flower. Ephemra runs on a second
+  engine of its own, stopped last: shutdown stops the Flows' scheduler before it closes the Ephemra node.
+- **Ephemra config.** The executor sets `deleteHookVersion` to `flower-cluster-v1` and the wrap-up policy to
+  `KEEP_WAITING`, whatever the given config says.
+- **Node row and lock.** The insert hook creates the lock and the `cluster_executor_node` row in the node's insert
+  transaction. The delete and loss hooks read the row `FOR UPDATE`; whichever runs first unlocks everything the lock
+  holds (`unlockAll`), deletes the row, then the lock. The other finds no row and does nothing.
+- **Create.** `ClusterStoreHook` takes the reservation at the start of the hook, in the create's transaction,
+  before anything is acquired: the FlowId isn't known earlier. A retried attempt reuses it. The hook fences the
+  node, then creates the resource and locks it. `committed` publishes the token. If the executor closed
+  meanwhile, it releases the token instead. `notCommitted` with an unknown outcome marks the reservation
+  `UNCERTAIN` with the tentative token, and the execution's end releases it. Any other `notCommitted` removes the
+  reservation.
+- **A final first write** (a `fail` before any save) only fences the node: there's no resource to delete.
+- **Pick-up** reads candidates in a total order, by due time (none first), then `flow_key`. It reads them a page
+  at a time (`pickUpPageSize`), each page continuing from where the last one ended (keyset pagination). It goes on
+  until its capacity is filled or a page comes back short. Candidates it skips don't use capacity, so a Flow
+  deferred here can't hide the ones after it. It skips a Flow that is reserved, that couldn't be resumed here
+  recently, or that an execution of this process still runs. The acquisition reads the row with
+  `MySqlFlowStore.getForUpdate(tx, flowKey)` (added to flower-persistence-mysql), in the pick-up's transaction,
+  after `lockResource`, and checks it's RUNNING with the reserved FlowId.
+- **Recovery and release.** One path for every release: `settle(reservation)` releases the reservation's token, if
+  any, once, then removes the reservation. A release is retried with the same token, up to `releaseAttempts`, on
+  any failure but `OwnershipLostException` or `NoSuchElementException` (nothing to release). After that, the
+  reservation is removed, and the sweep picks up what's left.
+- **Unresumable Flows** (open question 2): released, reported to `onUnresumable`, and not picked up by this process
+  again for `unresumableBackoff` (5 minutes by default). Nothing is quarantined in the database yet. An engine
+  refusal because the FlowId is already running here (`FlowAlreadyRunningException`, typed in Flower for this) is
+  temporary, not unresumable. An earlier execution, whose ownership is gone (e.g. the sweep released its Flow),
+  still runs it, and ends at its next write. The Flow is released without a report or a backoff. Pick-up then
+  skips it while this process has an execution of it that hasn't ended, as it counts its live executions per
+  FlowId.
+- **Capacity** (open question 1): pick-up stops at `maxRunning` reservations; `start` doesn't. Candidates are
+  ordered by `execute_at`.
+- **Clustered FlowTypes** must be `@Persistent`: `build()` refuses one without a persistence mapping, as its Flows
+  would run without being saved, owned or fenced. `start(flow)` accepts only the executor's own FlowTypes.
+- **Readiness.** `start()` completes once the node's listener has installed the node and its lock, not on Ephemra's
+  `established()`, which completes before the listener is called. It fails if the node fails.
+- **Unmanaged starts.** The executor installs `FlowerPersistence` with a factory that throws
+  `UnmanagedStartException`: a clustered Flow started with the engine's own `runFlow` fails at its first write,
+  before anything is saved.
+- **Shutdown drain.** `LIVE` and `UNCERTAIN` reservations are released. `PENDING` ones are left to settle through
+  their acquisition's outcome, unless they already hold a token committed after the close. Anything still unsettled
+  after `drainTimeout` is left to the node's loss hook. If the node doesn't close within twice `drainTimeout`, or
+  its close fails, `shutdown()` fails with `IncompleteShutdownException`. After a timeout the loss hook may still
+  be running, so the pool must stay open. The close goes on regardless. Once it completes, Ephemra's engine is
+  stopped, and a later `shutdown()` call completes successfully: each call applies its own timeout to the actual
+  completion. A shutdown before the node is established fails the pending `start()`, and the executor can't be
+  started afterwards.
 
 ## Open questions
 

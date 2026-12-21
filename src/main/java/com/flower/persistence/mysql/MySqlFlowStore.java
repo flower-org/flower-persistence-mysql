@@ -129,6 +129,7 @@ public final class MySqlFlowStore implements FlowStore {
   private final String update;
   private final String selectOne;
   private final String selectRunning;
+  private final String selectByKeyForUpdate;
 
   /** A standalone store: {@link FlowStoreTables#DEFAULT}, no hook. */
   public MySqlFlowStore(Pool pool) {
@@ -163,6 +164,7 @@ public final class MySqlFlowStore implements FlowStore {
                 + "WHERE flow_key = ? AND `version` = ? AND `status` = 'RUNNING' AND flow_type_name = ?");
     selectOne = tables.render("SELECT " + COLUMNS + " FROM {flow} WHERE flow_id = ?");
     selectRunning = tables.render("SELECT " + COLUMNS + " FROM {flow} WHERE `status` = 'RUNNING'");
+    selectByKeyForUpdate = tables.render("SELECT " + COLUMNS + " FROM {flow} WHERE flow_key = ? FOR UPDATE");
   }
 
   public FlowStoreTables tables() {
@@ -467,6 +469,23 @@ public final class MySqlFlowStore implements FlowStore {
         pool.preparedQuery(selectOne)
             .execute(Tuple.of(flowId))
             .map(rows -> rows.size() == 0 ? Optional.empty() : Optional.of(toStored(rows.iterator().next()))));
+  }
+
+  /**
+   * Reads a Flow's record by its key, in the caller's transaction {@code tx}, locking its row ({@code FOR UPDATE})
+   * until {@code tx} ends: e.g. to pick the Flow up, after acquiring it in {@code tx}. Never begins, commits or rolls
+   * back.
+   *
+   * @param flowKey the Flow's {@code flow_key}
+   * @return its record, or empty if there's no such row
+   */
+  public Future<Optional<StoredFlow>> getForUpdate(SqlConnection tx, long flowKey) {
+    if (tx.transaction() == null) {
+      return Future.failedFuture(new IllegalStateException("The connection isn't in a transaction"));
+    }
+    return tx.preparedQuery(selectByKeyForUpdate)
+        .execute(Tuple.of(flowKey))
+        .map(rows -> rows.size() == 0 ? Optional.empty() : Optional.of(toStored(rows.iterator().next())));
   }
 
   @Override
