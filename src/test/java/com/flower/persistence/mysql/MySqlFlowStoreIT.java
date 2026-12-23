@@ -18,6 +18,9 @@ import com.flower.conf.FlowFuture;
 import com.flower.conf.InOutPrm;
 import com.flower.conf.Transition;
 import com.flower.engine.Flower;
+import com.flower.mysql.transactions.FaultProxy;
+import com.flower.mysql.transactions.HiddenRollbackException;
+import com.flower.mysql.transactions.TestDatabases;
 import com.flower.persistence.Checkpoint;
 import com.flower.persistence.ExecutionContext;
 import com.flower.persistence.FlowFail;
@@ -42,6 +45,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -71,6 +75,7 @@ public class MySqlFlowStoreIT {
 
   @Nullable private static Vertx vertx;
   private static Pool pool;
+  private static MySQLConnectOptions options;
   private static MySqlFlowStore store;
 
   @BeforeAll
@@ -78,7 +83,7 @@ public class MySqlFlowStoreIT {
     String host = System.getenv("FLOWER_MYSQL_HOST");
     assumeTrue(host != null, "FLOWER_MYSQL_HOST not set");
     vertx = Vertx.vertx();
-    MySQLConnectOptions options =
+    options =
         new MySQLConnectOptions()
             .setHost(host)
             .setPort(Integer.parseInt(env("FLOWER_MYSQL_PORT", "3306")))
@@ -341,6 +346,67 @@ public class MySqlFlowStoreIT {
     assertEquals("notCommitted CREATE null unknown=false", hook.events.get(hook.events.size() - 1));
   }
 
+  // ---------------- Rollbacks the database doesn't report ----------------
+
+  /**
+   * A write's transaction rolled back unseen right after the hook's insert, as on Galera when a conflict goes to a
+   * statement's close: the guard fails it, with nothing of it committed, and it's retried like a conflict.
+   */
+  @Test
+  void aWriteRolledBackUnseenIsRetried() throws Exception {
+    RecordingHook hook = new RecordingHook();
+    String flowId = newFlowId();
+    try (FaultProxy proxy = new FaultProxy(options.getHost(), options.getPort())) {
+      CompletableFuture<Void> applied = proxy.arm(FaultProxy.Fault.HIDDEN_ROLLBACK, "INSERT INTO " + MARKER);
+      Pool proxied = proxiedPool(proxy);
+      try {
+        MySqlFlowStore hooked = new MySqlFlowStore(proxied, TABLES, hook, RetryPolicy.DEFAULT);
+        assertEquals(1L, hooked.save(new FlowSave(flowId, "T", 0, Checkpoint.BEFORE_FLOW, null, new byte[0])).get());
+        applied.get(30, TimeUnit.SECONDS);
+      } finally {
+        await(proxied.close());
+      }
+    }
+    assertEquals(2, hook.runs.get(), "the hook ran again, in the retry");
+    assertEquals(List.of(flowId + "/0"), markers(), "one marker: the retry's");
+    assertEquals(1, store.get(flowId).get().orElseThrow().version());
+    assertEquals("committed CREATE CREATE#2", hook.events.get(hook.events.size() - 1));
+    assertEquals(0, hook.events.stream().filter(event -> event.startsWith("notCommitted")).count());
+  }
+
+  /** Without retries, the write fails with {@link HiddenRollbackException}: a known rollback, nothing committed. */
+  @Test
+  void aWriteRolledBackUnseenFailsWithNothingCommitted() throws Exception {
+    RecordingHook hook = new RecordingHook();
+    String flowId = newFlowId();
+    try (FaultProxy proxy = new FaultProxy(options.getHost(), options.getPort())) {
+      CompletableFuture<Void> applied = proxy.arm(FaultProxy.Fault.HIDDEN_ROLLBACK, "INSERT INTO " + MARKER);
+      Pool proxied = proxiedPool(proxy);
+      try {
+        MySqlFlowStore hooked = new MySqlFlowStore(proxied, TABLES, hook, RetryPolicy.NONE);
+        ExecutionException e =
+            assertThrows(
+                ExecutionException.class,
+                () -> hooked.save(new FlowSave(flowId, "T", 0, Checkpoint.BEFORE_FLOW, null, new byte[0])).get());
+        assertInstanceOf(HiddenRollbackException.class, e.getCause(), String.valueOf(e.getCause()));
+        applied.get(30, TimeUnit.SECONDS);
+      } finally {
+        await(proxied.close());
+      }
+    }
+    assertEquals(Optional.empty(), store.get(flowId).get(), "neither the Flow's insert, nor the hook's, committed");
+    assertEquals(List.of(), markers());
+    assertEquals("notCommitted CREATE CREATE#1 unknown=false", hook.events.get(hook.events.size() - 1));
+  }
+
+  private static Pool proxiedPool(FaultProxy proxy) {
+    return MySQLBuilder.pool()
+        .with(new PoolOptions().setMaxSize(2))
+        .connectingTo(TestDatabases.proxied(options, proxy))
+        .using(Objects.requireNonNull(vertx))
+        .build();
+  }
+
   /** A real deadlock between two writes: one is rolled back by the server, retried, and both succeed. */
   @Test
   void aRealDeadlockIsRetried() throws Exception {
@@ -406,7 +472,8 @@ public class MySqlFlowStoreIT {
                 .<Void>mapEmpty()
                 .recover(
                     error -> MySqlFlowStore.isConflict(error) ? Future.succeededFuture() : Future.failedFuture(error));
-    MySqlFlowStore hooked = new MySqlFlowStore(pool, TABLES, swallowing, RetryPolicy.DEFAULT);
+    // No retries: the losing write's own attempt is the one to see fail
+    MySqlFlowStore hooked = new MySqlFlowStore(pool, TABLES, swallowing, RetryPolicy.NONE);
     CompletableFuture<Long> first = hooked.save(new FlowSave(a, "T", 1, Checkpoint.BEFORE_STEP, null, new byte[0]));
     CompletableFuture<Long> second = hooked.save(new FlowSave(b, "T", 1, Checkpoint.BEFORE_STEP, null, new byte[0]));
     List<String> won = new ArrayList<>();

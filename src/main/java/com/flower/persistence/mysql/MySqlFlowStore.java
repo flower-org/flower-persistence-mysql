@@ -1,5 +1,8 @@
 package com.flower.persistence.mysql;
 
+import com.flower.mysql.transactions.CommitOutcomeUnknownException;
+import com.flower.mysql.transactions.GuardedTransactions;
+import com.flower.mysql.transactions.HiddenRollbackException;
 import com.flower.persistence.Checkpoint;
 import com.flower.persistence.FlowFail;
 import com.flower.persistence.FlowSave;
@@ -15,8 +18,6 @@ import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.Row;
 import io.vertx.sqlclient.RowSet;
 import io.vertx.sqlclient.SqlConnection;
-import io.vertx.sqlclient.Transaction;
-import io.vertx.sqlclient.TransactionRollbackException;
 import io.vertx.sqlclient.Tuple;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
@@ -30,7 +31,6 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.Function;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import javax.annotation.Nullable;
@@ -59,7 +59,8 @@ import javax.annotation.Nullable;
  * <p>A refused write fails with {@link FlowWriteConflictException}, writing nothing. A write whose commit wasn't
  * acknowledged fails with {@link CommitOutcomeUnknownException}: it may or may not have committed. A transaction
  * that rolls back because of a conflict (MySQL error 1213, a deadlock or a Galera certification conflict, or
- * MariaDB's 1020) is retried from the start, hook included, by the {@link RetryPolicy}.
+ * MariaDB's 1020) is retried from the start, hook included, by the {@link RetryPolicy}; so is one rolled back
+ * without the database reporting it, which {@link GuardedTransactions} detects ({@link HiddenRollbackException}).
  *
  * <p>FlowIds must be ASCII, at most {@value #MAX_FLOW_ID} characters, FlowType names at most {@value
  * #MAX_FLOW_TYPE_NAME} characters, checkpoints at most {@value #MAX_CHECKPOINT_BYTES} bytes, and due times within
@@ -231,12 +232,7 @@ public final class MySqlFlowStore implements FlowStore {
     AtomicReference<R> acquired = new AtomicReference<>();
     Future<Long> outcome;
     try {
-      outcome =
-          pool.getConnection()
-              .compose(
-                  conn ->
-                      inTransaction(conn, tx -> body(tx, hook, write, values, hooked, acquired))
-                          .eventually(() -> conn.close()));
+      outcome = GuardedTransactions.run(pool, tx -> body(tx, hook, write, values, hooked, acquired));
     } catch (RuntimeException e) {
       outcome = Future.failedFuture(e);
     }
@@ -271,61 +267,6 @@ public final class MySqlFlowStore implements FlowStore {
           }
           result.completeExceptionally(error);
         });
-  }
-
-  /**
-   * Runs {@code body} in a transaction on {@code conn}, and commits it. Fails with {@link
-   * CommitOutcomeUnknownException} if the commit wasn't acknowledged; any other failure means nothing was
-   * committed.
-   */
-  private static <T> Future<T> inTransaction(SqlConnection conn, Function<SqlConnection, Future<T>> body) {
-    return conn.begin()
-        .compose(
-            tx -> {
-              Future<T> run;
-              try {
-                run = body.apply(conn);
-              } catch (RuntimeException e) {
-                run = Future.failedFuture(e);
-              }
-              return run.transform(
-                  ran ->
-                      ran.succeeded()
-                          ? commit(tx, ran.result())
-                          : rollback(tx).transform(ignored -> Future.<T>failedFuture(ran.cause())));
-            });
-  }
-
-  private static <T> Future<T> commit(Transaction tx, T value) {
-    return tx.commit()
-        .transform(
-            committed -> {
-              if (committed.succeeded()) {
-                return Future.succeededFuture(value);
-              }
-              Throwable error = committed.cause();
-              return Future.failedFuture(isKnownRollback(error) ? error : new CommitOutcomeUnknownException(error));
-            });
-  }
-
-  /** Rolls back, ignoring failures: a statement's failure may have rolled the transaction back already. */
-  private static Future<Void> rollback(Transaction tx) {
-    try {
-      return tx.rollback().recover(ignored -> Future.succeededFuture());
-    } catch (RuntimeException e) {
-      return Future.succeededFuture();
-    }
-  }
-
-  /**
-   * Whether a failed commit is known not to have committed: the server answered it with an error (e.g. a Galera
-   * certification conflict), or Vert.x had rolled the transaction back already, because a statement in it failed
-   * (e.g. one a hook recovered from), and didn't send the commit. Anything else, e.g. a lost connection, leaves the
-   * outcome unknown.
-   */
-  static boolean isKnownRollback(Throwable commitError) {
-    Throwable cause = unwrap(commitError);
-    return cause instanceof MySQLException || cause instanceof TransactionRollbackException;
   }
 
   private <R> Future<Long> body(
@@ -427,8 +368,9 @@ public final class MySqlFlowStore implements FlowStore {
   /**
    * Runs the hook between a savepoint and its release. If the server rolled the transaction back while the hook
    * ran (e.g. a deadlock it recovered from, against its contract), the savepoint is gone with it: the release fails
-   * (error 1305), and so does the write, instead of the store's own statements committing on their own, in what
-   * would be a new transaction.
+   * (error 1305), and so does the write, with {@link HiddenRollbackException}, instead of the store's own statements
+   * committing on their own, in what would be a new transaction. Retried like a conflict, as for a rollback on Galera
+   * the database didn't report.
    */
   private <R> Future<Void> runHook(
       SqlConnection tx,
@@ -451,9 +393,25 @@ public final class MySqlFlowStore implements FlowStore {
               return ran.compose(
                   value -> {
                     acquired.set(value);
-                    return tx.query(RELEASE_SAVEPOINT).execute().<Void>mapEmpty();
+                    return tx.query(RELEASE_SAVEPOINT)
+                        .execute()
+                        .<Void>mapEmpty()
+                        .recover(error -> Future.failedFuture(savepointGone(error)));
                   });
             });
+  }
+
+  /**
+   * The hook's savepoint release failed: if the savepoint is gone (error 1305), and the hook didn't fail, the
+   * transaction was rolled back without the database reporting it, as {@link GuardedTransactions}' own savepoint
+   * would find later. A {@link HiddenRollbackException} then, retried like a conflict; otherwise {@code error}.
+   */
+  private static Throwable savepointGone(Throwable error) {
+    Throwable cause = unwrap(error);
+    boolean gone =
+        cause instanceof MySQLException
+            && ((MySQLException) cause).getErrorCode() == GuardedTransactions.ER_SP_DOES_NOT_EXIST;
+    return gone ? new HiddenRollbackException(cause) : error;
   }
 
   // ---------------- Reads ----------------
@@ -605,6 +563,10 @@ public final class MySqlFlowStore implements FlowStore {
   /** A transaction rolled back because a concurrent one won: retry it. */
   static boolean isConflict(Throwable error) {
     Throwable cause = unwrap(error);
+    if (cause instanceof HiddenRollbackException) {
+      // Rolled back, as by a conflict, unreported: on Galera, a conflict swallowed by a statement's close
+      return true;
+    }
     if (cause instanceof MySQLException) {
       int code = ((MySQLException) cause).getErrorCode();
       return code == ER_LOCK_DEADLOCK || code == ER_CHECKREAD;

@@ -6,13 +6,14 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.flower.mysql.transactions.CommitOutcomeUnknownException;
+import com.flower.mysql.transactions.HiddenRollbackException;
 import com.flower.persistence.Checkpoint;
 import com.flower.persistence.ExecutionContext;
 import com.flower.persistence.FlowFail;
 import com.flower.persistence.FlowSave;
 import com.flower.persistence.FlowWrite;
 import io.vertx.mysqlclient.MySQLException;
-import io.vertx.sqlclient.TransactionRollbackException;
 import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
@@ -111,11 +112,8 @@ public class MySqlFlowStoreTest {
     assertFalse(MySqlFlowStore.isConflict(new IOException("closed")));
     assertTrue(MySqlFlowStore.isDuplicate(duplicate));
     assertFalse(MySqlFlowStore.isDuplicate(deadlock));
-    // The server answered the commit: it didn't commit. No answer: unknown.
-    assertTrue(MySqlFlowStore.isKnownRollback(deadlock));
-    assertFalse(MySqlFlowStore.isKnownRollback(new IOException("connection closed")));
-    // Vert.x rolled back already, after a failed statement, and didn't send the commit
-    assertTrue(MySqlFlowStore.isKnownRollback(TransactionRollbackException.INSTANCE));
+    // Rolled back unreported: retried like a conflict
+    assertTrue(MySqlFlowStore.isConflict(new CompletionException(new HiddenRollbackException(deadlock))));
     // An unknown outcome is never a conflict to retry
     assertFalse(MySqlFlowStore.isConflict(new CommitOutcomeUnknownException(deadlock)));
   }
