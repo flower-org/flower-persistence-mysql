@@ -54,4 +54,18 @@ public interface FlowStoreHook<R> {
    * @param error why the write failed; the store's future fails with it
    */
   default void notCommitted(HookedWrite write, @Nullable R acquired, Throwable error, boolean outcomeUnknown) {}
+
+  /**
+   * Whether {@code error}, the failure of this hook's {@link #inTransaction} in a write's last attempt, is the hook
+   * refusing the write, e.g. because the writing execution no longer owns the Flow: reported to a {@link
+   * FlowStoreObserver} as {@link FlowWriteEvent.Outcome#REFUSED_BY_HOOK} rather than {@code FAILED}. Asked only
+   * about the hook's own failures, never about one from before it ran or after, e.g. a connection refused. Changes
+   * nothing else. Must not throw or block; an exception (not a {@link VirtualMachineError}) counts as false.
+   *
+   * @param error how {@code inTransaction} failed, or what it threw, unwrapped from any {@link
+   *     java.util.concurrent.CompletionException}
+   */
+  default boolean refused(Throwable error) {
+    return false;
+  }
 }

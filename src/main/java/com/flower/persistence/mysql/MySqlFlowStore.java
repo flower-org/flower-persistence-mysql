@@ -21,17 +21,22 @@ import io.vertx.sqlclient.RowSet;
 import io.vertx.sqlclient.SqlConnection;
 import io.vertx.sqlclient.Tuple;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import javax.annotation.Nullable;
@@ -86,6 +91,11 @@ import javax.annotation.Nullable;
  * {@code DATETIME(3)} values (they're whole milliseconds already, see {@link FlowSave}), and {@code created_at} /
  * {@code updated_at} are the database's {@code UTC_TIMESTAMP(3)}.
  *
+ * <h2>Observers</h2>
+ *
+ * <p>A {@link TransactionObserver} is told about each transaction attempt, labelled {@link #OP_SAVE}; a {@link
+ * FlowStoreObserver} about each logical write, once, with its final outcome, its attempts and its retries by reason.
+ *
  * <p>Thread-safe. Futures complete on the pool's Vert.x context: don't block in their callbacks.
  */
 public final class MySqlFlowStore implements FlowStore {
@@ -127,8 +137,19 @@ public final class MySqlFlowStore implements FlowStore {
    */
   public static final String OP_SAVE = "store.save";
 
+  private static final long OBSERVER_LOG_INTERVAL_NANOS = TimeUnit.MINUTES.toNanos(1);
+  private static final AtomicLong observerFailureLogged =
+      new AtomicLong(System.nanoTime() - OBSERVER_LOG_INTERVAL_NANOS);
+
+  /** Runs one attempt's transaction: {@link GuardedTransactions#run}, or a test's stand-in. */
+  interface Transactions {
+    Future<Long> run(Function<SqlConnection, Future<Long>> body);
+  }
+
   private final Pool pool;
   private final TransactionObserver observer;
+  private final FlowStoreObserver writeObserver;
+  private final Transactions transactions;
   private final FlowStoreTables tables;
   private final FlowStoreHook<?> hook;
   private final RetryPolicy retry;
@@ -165,8 +186,43 @@ public final class MySqlFlowStore implements FlowStore {
    */
   public MySqlFlowStore(
       Pool pool, FlowStoreTables tables, FlowStoreHook<?> hook, RetryPolicy retry, TransactionObserver observer) {
+    this(pool, tables, hook, retry, observer, FlowStoreObserver.NONE);
+  }
+
+  /**
+   * As {@link #MySqlFlowStore(Pool, FlowStoreTables, FlowStoreHook, RetryPolicy, TransactionObserver)}, also
+   * reporting each logical write to {@code writeObserver}, once, with its final outcome.
+   */
+  public MySqlFlowStore(
+      Pool pool,
+      FlowStoreTables tables,
+      FlowStoreHook<?> hook,
+      RetryPolicy retry,
+      TransactionObserver observer,
+      FlowStoreObserver writeObserver) {
+    this(pool, tables, hook, retry, observer, writeObserver, null);
+  }
+
+  /** For tests: each attempt's transaction run by {@code transactions}, in place of the guard. */
+  static MySqlFlowStore withTransactions(
+      Pool pool, FlowStoreHook<?> hook, RetryPolicy retry, FlowStoreObserver writeObserver, Transactions transactions) {
+    return new MySqlFlowStore(
+        pool, FlowStoreTables.DEFAULT, hook, retry, TransactionObserver.NONE, writeObserver, transactions);
+  }
+
+  private MySqlFlowStore(
+      Pool pool,
+      FlowStoreTables tables,
+      FlowStoreHook<?> hook,
+      RetryPolicy retry,
+      TransactionObserver observer,
+      FlowStoreObserver writeObserver,
+      @Nullable Transactions transactions) {
     this.pool = Objects.requireNonNull(pool, "pool");
     this.observer = Objects.requireNonNull(observer, "observer");
+    this.writeObserver = Objects.requireNonNull(writeObserver, "writeObserver");
+    this.transactions =
+        transactions != null ? transactions : body -> GuardedTransactions.run(this.pool, OP_SAVE, this.observer, body);
     this.tables = Objects.requireNonNull(tables, "tables");
     this.hook = Objects.requireNonNull(hook, "hook");
     this.retry = Objects.requireNonNull(retry, "retry");
@@ -194,22 +250,32 @@ public final class MySqlFlowStore implements FlowStore {
 
   @Override
   public CompletableFuture<Long> save(FlowSave save) {
+    // From the call: preparing a large checkpoint counts too
+    Tracking tracking = tracking();
     Instant executeAt = save.executeAt();
     // FlowSave.checkpoint() copies: once is enough
     byte[] checkpoint = save.checkpoint();
     try {
       validateSave(save, checkpoint.length);
     } catch (IllegalArgumentException e) {
-      return CompletableFuture.failedFuture(e);
+      return invalid(save, e, tracking);
     }
     return write(
         save,
-        new Values(save.at().name(), executeAt == null ? null : toDb(executeAt), Buffer.buffer(checkpoint), null));
+        new Values(save.at().name(), executeAt == null ? null : toDb(executeAt), Buffer.buffer(checkpoint), null),
+        tracking);
   }
 
   @Override
   public CompletableFuture<Long> fail(FlowFail fail) {
-    return write(fail, new Values(null, null, null, truncate(fail.error())));
+    Tracking tracking = tracking();
+    return write(fail, new Values(null, null, null, truncate(fail.error())), tracking);
+  }
+
+  /** A new write's tracking, started now; null without an observer. */
+  @Nullable
+  private Tracking tracking() {
+    return writeObserver == FlowStoreObserver.NONE ? null : new Tracking();
   }
 
   /** What a write puts in the row, besides its identity, status and version. */
@@ -231,27 +297,56 @@ public final class MySqlFlowStore implements FlowStore {
     }
   }
 
-  private CompletableFuture<Long> write(FlowWrite write, Values values) {
+  private CompletableFuture<Long> write(FlowWrite write, Values values, @Nullable Tracking tracking) {
     try {
       validate(write);
     } catch (IllegalArgumentException e) {
-      return CompletableFuture.failedFuture(e);
+      return invalid(write, e, tracking);
     }
     CompletableFuture<Long> result = new CompletableFuture<>();
-    attempt(hook, write, values, 1, result);
+    attempt(hook, write, values, 1, tracking, result);
     return result;
   }
 
-  /** Runs attempt {@code attempt} of {@code write}'s transaction, completing {@code result} unless it retries. */
+  /** A write refused before any attempt. */
+  private CompletableFuture<Long> invalid(
+      FlowWrite write, IllegalArgumentException error, @Nullable Tracking tracking) {
+    if (tracking != null) {
+      report(write, tracking, FlowWriteEvent.Outcome.INVALID, error);
+    }
+    return CompletableFuture.failedFuture(error);
+  }
+
+  /** A logical write's attempts so far, for its {@link FlowWriteEvent}: kept only for an observer. */
+  private static final class Tracking {
+    final long started = System.nanoTime();
+    int attempts;
+    final Map<FlowWriteEvent.RetryReason, Integer> retries = new EnumMap<>(FlowWriteEvent.RetryReason.class);
+  }
+
+  /**
+   * Runs attempt {@code attempt} of {@code write}'s transaction, completing {@code result} unless it retries.
+   *
+   * @param tracking the write's attempts so far; null without an observer
+   */
   private <R> void attempt(
-      FlowStoreHook<R> hook, FlowWrite write, Values values, int attempt, CompletableFuture<Long> result) {
+      FlowStoreHook<R> hook,
+      FlowWrite write,
+      Values values,
+      int attempt,
+      @Nullable Tracking tracking,
+      CompletableFuture<Long> result) {
+    if (tracking != null) {
+      tracking.attempts = attempt;
+    }
     // Set once the hook ran in this attempt
     AtomicReference<HookedWrite> hooked = new AtomicReference<>();
     AtomicReference<R> acquired = new AtomicReference<>();
+    // Set if the hook's inTransaction failed in this attempt: only its own failures can be its refusals
+    AtomicReference<Throwable> hookFailure = new AtomicReference<>();
     Future<Long> outcome;
     try {
-      outcome =
-          GuardedTransactions.run(pool, OP_SAVE, observer, tx -> body(tx, hook, write, values, hooked, acquired));
+      outcome = transactions.run(tx -> body(tx, hook, write, values, hooked, acquired, hookFailure));
     } catch (RuntimeException e) {
       outcome = Future.failedFuture(e);
     }
@@ -262,30 +357,147 @@ public final class MySqlFlowStore implements FlowStore {
             if (hookedWrite != null) {
               try {
                 hook.committed(hookedWrite, acquired.get());
-              } catch (RuntimeException e) {
-                LOGGER.log(Level.WARNING, "FlowStoreHook.committed threw; ignored", e);
+              } catch (VirtualMachineError e) {
+                throw e;
+              } catch (Throwable e) {
+                log("FlowStoreHook.committed threw; ignored", e);
               }
+            }
+            if (tracking != null) {
+              report(write, tracking, FlowWriteEvent.Outcome.COMMITTED, null);
             }
             result.complete(done.result());
             return;
           }
           Throwable error = done.cause();
           boolean outcomeUnknown = error instanceof CommitOutcomeUnknownException;
-          if (!outcomeUnknown && isConflict(error) && attempt < retry.maxAttempts()) {
+          @Nullable FlowWriteEvent.RetryReason reason = outcomeUnknown ? null : retryReason(error);
+          if (reason != null && attempt < retry.maxAttempts()) {
+            if (tracking != null) {
+              tracking.retries.merge(reason, 1, Integer::sum);
+            }
             long backoff = retry.backoffMillis(attempt);
             CompletableFuture.delayedExecutor(backoff, TimeUnit.MILLISECONDS)
-                .execute(() -> attempt(hook, write, values, attempt + 1, result));
+                .execute(() -> attempt(hook, write, values, attempt + 1, tracking, result));
             return;
           }
           if (hookedWrite != null) {
             try {
               hook.notCommitted(hookedWrite, acquired.get(), error, outcomeUnknown);
-            } catch (RuntimeException e) {
-              LOGGER.log(Level.WARNING, "FlowStoreHook.notCommitted threw; ignored", e);
+            } catch (VirtualMachineError e) {
+              throw e;
+            } catch (Throwable e) {
+              log("FlowStoreHook.notCommitted threw; ignored", e);
             }
+          }
+          if (tracking != null) {
+            report(write, tracking, outcome(hook, error, hookFailure.get(), outcomeUnknown, reason != null), error);
           }
           result.completeExceptionally(error);
         });
+  }
+
+  /**
+   * How a write that failed with {@code error} ended.
+   *
+   * @param hookFailure how the hook's {@code inTransaction} failed in the last attempt; null if it didn't, or didn't
+   *     run. Only that failure can be the hook's refusal: not, e.g., a connection refused before it ran
+   */
+  private static FlowWriteEvent.Outcome outcome(
+      FlowStoreHook<?> hook,
+      Throwable error,
+      @Nullable Throwable hookFailure,
+      boolean outcomeUnknown,
+      boolean retryable) {
+    if (outcomeUnknown) {
+      return FlowWriteEvent.Outcome.OUTCOME_UNKNOWN;
+    }
+    if (retryable) {
+      // Only an attempt that ran out of retries ends on a retryable rollback
+      return FlowWriteEvent.Outcome.RETRIES_EXHAUSTED;
+    }
+    Throwable cause = unwrap(error);
+    if (cause instanceof FlowWriteConflictException) {
+      return FlowWriteEvent.Outcome.CONFLICT;
+    }
+    if (hookFailure == null || unwrap(hookFailure) != cause) {
+      return FlowWriteEvent.Outcome.FAILED;
+    }
+    boolean refused;
+    try {
+      refused = hook.refused(cause);
+    } catch (VirtualMachineError e) {
+      throw e;
+    } catch (Throwable e) {
+      log("FlowStoreHook.refused threw; counted as false", e);
+      refused = false;
+    }
+    return refused ? FlowWriteEvent.Outcome.REFUSED_BY_HOOK : FlowWriteEvent.Outcome.FAILED;
+  }
+
+  private void report(
+      FlowWrite write, Tracking tracking, FlowWriteEvent.Outcome outcome, @Nullable Throwable failure) {
+    report(
+        write,
+        tracking.attempts,
+        tracking.retries,
+        Duration.ofNanos(Math.max(0, System.nanoTime() - tracking.started)),
+        outcome,
+        failure);
+  }
+
+  /** Tells the write observer, contained: an exception it throws changes nothing. */
+  private void report(
+      FlowWrite write,
+      int attempts,
+      Map<FlowWriteEvent.RetryReason, Integer> retries,
+      Duration latency,
+      FlowWriteEvent.Outcome outcome,
+      @Nullable Throwable failure) {
+    try {
+      FlowWriteEvent event =
+          new FlowWriteEvent(
+              write.flowTypeName(),
+              write.flowId(),
+              HookedWrite.Kind.of(write),
+              write instanceof FlowSave ? ((FlowSave) write).at() : null,
+              write.status(),
+              outcome,
+              attempts,
+              retries,
+              latency,
+              failure);
+      writeObserver.onWrite(event);
+    } catch (VirtualMachineError e) {
+      throw e;
+    } catch (Throwable e) {
+      logObserverFailure(e);
+    }
+  }
+
+  /** For tests: the next observer failure is logged, whenever the last was. */
+  static void logNextObserverFailure() {
+    observerFailureLogged.set(System.nanoTime() - OBSERVER_LOG_INTERVAL_NANOS);
+  }
+
+  /** Logs a write observer's failure, at most once a minute. */
+  private static void logObserverFailure(Throwable error) {
+    long now = System.nanoTime();
+    long last = observerFailureLogged.get();
+    if (now - last >= OBSERVER_LOG_INTERVAL_NANOS && observerFailureLogged.compareAndSet(last, now)) {
+      log("A FlowStoreObserver failed; ignored, and not logged again for a minute", error);
+    }
+  }
+
+  /** A warning; a logger that throws is ignored, so it can't change a write's outcome. */
+  private static void log(String message, Throwable error) {
+    try {
+      LOGGER.log(Level.WARNING, message, error);
+    } catch (VirtualMachineError e) {
+      throw e;
+    } catch (Throwable e) {
+      // Logging failed: nothing more to do
+    }
   }
 
   private <R> Future<Long> body(
@@ -294,7 +506,8 @@ public final class MySqlFlowStore implements FlowStore {
       FlowWrite write,
       Values values,
       AtomicReference<HookedWrite> hooked,
-      AtomicReference<R> acquired) {
+      AtomicReference<R> acquired,
+      AtomicReference<Throwable> hookFailure) {
     HookedWrite.Kind kind = HookedWrite.Kind.of(write);
     long expectedVersion = write.expectedVersion();
     if (expectedVersion == 0) {
@@ -321,7 +534,7 @@ public final class MySqlFlowStore implements FlowStore {
                 if (flowKey == null) {
                   return Future.failedFuture(new IllegalStateException("No key generated for " + write.flowId()));
                 }
-                return runHook(tx, hook, new HookedWrite(write, flowKey, kind), hooked, acquired).map(1L);
+                return runHook(tx, hook, new HookedWrite(write, flowKey, kind), hooked, acquired, hookFailure).map(1L);
               });
     }
     return tx.preparedQuery(selectForWrite)
@@ -339,7 +552,7 @@ public final class MySqlFlowStore implements FlowStore {
                 return Future.failedFuture(new FlowWriteConflictException(refusal));
               }
               long flowKey = row.getLong("flow_key");
-              return runHook(tx, hook, new HookedWrite(write, flowKey, kind), hooked, acquired)
+              return runHook(tx, hook, new HookedWrite(write, flowKey, kind), hooked, acquired, hookFailure)
                   .compose(
                       ignored ->
                           tx.preparedQuery(update)
@@ -396,7 +609,8 @@ public final class MySqlFlowStore implements FlowStore {
       FlowStoreHook<R> hook,
       HookedWrite write,
       AtomicReference<HookedWrite> hooked,
-      AtomicReference<R> acquired) {
+      AtomicReference<R> acquired,
+      AtomicReference<Throwable> hookFailure) {
     return tx.query(SAVEPOINT)
         .execute()
         .compose(
@@ -406,17 +620,25 @@ public final class MySqlFlowStore implements FlowStore {
               try {
                 ran =
                     Objects.requireNonNull(hook.inTransaction(tx, write), "FlowStoreHook.inTransaction returned null");
-              } catch (RuntimeException e) {
+              } catch (VirtualMachineError e) {
+                throw e;
+              } catch (Throwable e) {
+                hookFailure.set(e);
                 return Future.failedFuture(e);
               }
-              return ran.compose(
-                  value -> {
-                    acquired.set(value);
-                    return tx.query(RELEASE_SAVEPOINT)
-                        .execute()
-                        .<Void>mapEmpty()
-                        .recover(error -> Future.failedFuture(savepointGone(error)));
-                  });
+              return ran.recover(
+                      error -> {
+                        hookFailure.set(error);
+                        return Future.failedFuture(error);
+                      })
+                  .compose(
+                      value -> {
+                        acquired.set(value);
+                        return tx.query(RELEASE_SAVEPOINT)
+                            .execute()
+                            .<Void>mapEmpty()
+                            .recover(error -> Future.failedFuture(savepointGone(error)));
+                      });
             });
   }
 
@@ -581,16 +803,27 @@ public final class MySqlFlowStore implements FlowStore {
 
   /** A transaction rolled back because a concurrent one won: retry it. */
   static boolean isConflict(Throwable error) {
+    return retryReason(error) != null;
+  }
+
+  /** Why the transaction that failed with {@code error} rolled back, if it's retried; null if it isn't. */
+  @Nullable
+  static FlowWriteEvent.RetryReason retryReason(Throwable error) {
     Throwable cause = unwrap(error);
     if (cause instanceof HiddenRollbackException) {
       // Rolled back, as by a conflict, unreported: on Galera, a conflict swallowed by a statement's close
-      return true;
+      return FlowWriteEvent.RetryReason.HIDDEN_ROLLBACK;
     }
     if (cause instanceof MySQLException) {
       int code = ((MySQLException) cause).getErrorCode();
-      return code == ER_LOCK_DEADLOCK || code == ER_CHECKREAD;
+      if (code == ER_LOCK_DEADLOCK) {
+        return FlowWriteEvent.RetryReason.DEADLOCK_OR_CERTIFICATION;
+      }
+      if (code == ER_CHECKREAD) {
+        return FlowWriteEvent.RetryReason.SNAPSHOT_CONFLICT;
+      }
     }
-    return false;
+    return null;
   }
 
   static boolean isDuplicate(Throwable error) {

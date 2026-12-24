@@ -5,15 +5,19 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.flower.mysql.transactions.RecordingObserver;
 import com.flower.mysql.transactions.TransactionEvent;
+import com.flower.mysql.transactions.TransactionObserver;
 import com.flower.persistence.Checkpoint;
 import com.flower.persistence.FlowSave;
+import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.mysqlclient.MySQLBuilder;
 import io.vertx.mysqlclient.MySQLConnectOptions;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.PoolOptions;
+import io.vertx.sqlclient.SqlConnection;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -59,5 +63,41 @@ class MySqlFlowStoreObserverTest {
     assertEquals(MySqlFlowStore.OP_SAVE, event.operation());
     assertEquals(TransactionEvent.Outcome.NOT_STARTED, event.outcome());
     assertEquals(TransactionEvent.ConnectionDisposition.NOT_ACQUIRED, event.connection());
+  }
+
+  /**
+   * The connection is refused, so the hook never runs: the write is FAILED, never the hook's refusal, even for a
+   * hook calling everything a refusal.
+   */
+  @Test
+  void aRefusedConnectionIsNeverTheHooksRefusal() {
+    AtomicInteger runs = new AtomicInteger();
+    FlowStoreHook<Void> refusingAll =
+        new FlowStoreHook<>() {
+          @Override
+          public Future<Void> inTransaction(SqlConnection tx, HookedWrite write) {
+            runs.incrementAndGet();
+            return Future.succeededFuture();
+          }
+
+          @Override
+          public boolean refused(Throwable error) {
+            return true;
+          }
+        };
+    RecordingWriteObserver writes = new RecordingWriteObserver();
+    MySqlFlowStore store =
+        new MySqlFlowStore(
+            refused, FlowStoreTables.DEFAULT, refusingAll, RetryPolicy.DEFAULT, TransactionObserver.NONE, writes);
+    assertThrows(
+        ExecutionException.class,
+        () ->
+            store
+                .save(new FlowSave("f", "T", 0, Checkpoint.BEFORE_FLOW, null, new byte[0]))
+                .get(30, TimeUnit.SECONDS));
+    assertEquals(0, runs.get());
+    FlowWriteEvent write = writes.single();
+    assertEquals(FlowWriteEvent.Outcome.FAILED, write.outcome());
+    assertEquals(1, write.attempts());
   }
 }

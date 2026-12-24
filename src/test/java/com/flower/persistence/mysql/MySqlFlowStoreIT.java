@@ -3,6 +3,7 @@ package com.flower.persistence.mysql;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -23,6 +24,7 @@ import com.flower.mysql.transactions.HiddenRollbackException;
 import com.flower.mysql.transactions.RecordingObserver;
 import com.flower.mysql.transactions.TestDatabases;
 import com.flower.mysql.transactions.TransactionEvent;
+import com.flower.mysql.transactions.TransactionObserver;
 import com.flower.persistence.Checkpoint;
 import com.flower.persistence.ExecutionContext;
 import com.flower.persistence.FlowFail;
@@ -47,6 +49,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -229,6 +232,8 @@ public class MySqlFlowStoreIT {
     final AtomicInteger runs = new AtomicInteger();
     final AtomicInteger conflictsToThrow = new AtomicInteger();
     volatile boolean fail;
+    /** Whether its failures are refusals, as an ownership check's would be. */
+    volatile boolean refuseWhenFailing;
 
     @Override
     public Future<String> inTransaction(SqlConnection tx, HookedWrite write) {
@@ -258,6 +263,11 @@ public class MySqlFlowStoreIT {
     public void notCommitted(HookedWrite write, @Nullable String acquired, Throwable error, boolean outcomeUnknown) {
       events.add("notCommitted " + write.kind() + " " + acquired + " unknown=" + outcomeUnknown);
     }
+
+    @Override
+    public boolean refused(Throwable error) {
+      return refuseWhenFailing && "not the owner".equals(error.getMessage());
+    }
   }
 
   @Test
@@ -281,7 +291,10 @@ public class MySqlFlowStoreIT {
   @Test
   void aFailingHookRollsTheWriteBack() throws Exception {
     RecordingHook hook = new RecordingHook();
-    MySqlFlowStore hooked = new MySqlFlowStore(pool, TABLES, hook, RetryPolicy.DEFAULT);
+    hook.refuseWhenFailing = true;
+    RecordingWriteObserver writes = new RecordingWriteObserver();
+    MySqlFlowStore hooked =
+        new MySqlFlowStore(pool, TABLES, hook, RetryPolicy.DEFAULT, TransactionObserver.NONE, writes);
     hook.fail = true;
     String flowId = newFlowId();
     ExecutionException e =
@@ -293,6 +306,10 @@ public class MySqlFlowStoreIT {
     assertEquals(Optional.empty(), store.get(flowId).get());
     assertEquals(List.of(), markers());
     assertEquals("notCommitted CREATE null unknown=false", hook.events.get(hook.events.size() - 1));
+    FlowWriteEvent refused = writes.single();
+    assertEquals(FlowWriteEvent.Outcome.REFUSED_BY_HOOK, refused.outcome());
+    assertEquals(1, refused.attempts());
+    assertSame(e.getCause(), refused.failure());
 
     hook.fail = false;
     hooked.save(new FlowSave(flowId, "T", 0, Checkpoint.BEFORE_FLOW, null, new byte[0])).get();
@@ -307,19 +324,29 @@ public class MySqlFlowStoreIT {
   @Test
   void aStaleWriteIsRefusedBeforeTheHook() throws Exception {
     RecordingHook hook = new RecordingHook();
-    MySqlFlowStore hooked = new MySqlFlowStore(pool, TABLES, hook, RetryPolicy.DEFAULT);
+    RecordingWriteObserver writes = new RecordingWriteObserver();
+    MySqlFlowStore hooked =
+        new MySqlFlowStore(pool, TABLES, hook, RetryPolicy.DEFAULT, TransactionObserver.NONE, writes);
     String flowId = created();
     assertConflict(hooked.save(new FlowSave(flowId, "T", 5, Checkpoint.BEFORE_STEP, null, new byte[0])));
     assertConflict(hooked.save(new FlowSave(flowId, "T", 0, Checkpoint.BEFORE_FLOW, null, new byte[0])));
     // The duplicate create ran no hook: its insert failed first
     assertEquals(List.of(), hook.events);
+    assertEquals(
+        List.of(HookedWrite.Kind.UPDATE, HookedWrite.Kind.CREATE),
+        writes.events().stream().map(FlowWriteEvent::kind).toList());
+    for (FlowWriteEvent event : writes.events()) {
+      assertEquals(FlowWriteEvent.Outcome.CONFLICT, event.outcome(), event.toString());
+      assertEquals(1, event.attempts());
+    }
   }
 
   @Test
   void conflictsAreRetriedFromTheStart() throws Exception {
     RecordingHook hook = new RecordingHook();
     RecordingObserver observer = new RecordingObserver();
-    MySqlFlowStore hooked = new MySqlFlowStore(pool, TABLES, hook, RetryPolicy.DEFAULT, observer);
+    RecordingWriteObserver writes = new RecordingWriteObserver();
+    MySqlFlowStore hooked = new MySqlFlowStore(pool, TABLES, hook, RetryPolicy.DEFAULT, observer, writes);
     hook.conflictsToThrow.set(2);
     String flowId = newFlowId();
     assertEquals(1L, hooked.save(new FlowSave(flowId, "T", 0, Checkpoint.BEFORE_FLOW, null, new byte[0])).get());
@@ -336,6 +363,13 @@ public class MySqlFlowStoreIT {
         TransactionEvent.Outcome.ROLLED_BACK,
         TransactionEvent.Outcome.ROLLED_BACK,
         TransactionEvent.Outcome.COMMITTED);
+    // One event for the logical write, with its final outcome
+    FlowWriteEvent write = writes.single();
+    assertEquals(FlowWriteEvent.Outcome.COMMITTED, write.outcome());
+    assertEquals(3, write.attempts());
+    assertEquals(Map.of(FlowWriteEvent.RetryReason.DEADLOCK_OR_CERTIFICATION, 2), write.retries());
+    assertEquals(HookedWrite.Kind.CREATE, write.kind());
+    assertEquals(Checkpoint.BEFORE_FLOW, write.checkpoint());
   }
 
   /** Each of {@code observer}'s events: a {@code store.save}, its connection given back, with these outcomes. */
@@ -351,8 +385,15 @@ public class MySqlFlowStoreIT {
   @Test
   void conflictsFailTheWriteOnceAttemptsRunOut() throws Exception {
     RecordingHook hook = new RecordingHook();
+    RecordingWriteObserver writes = new RecordingWriteObserver();
     MySqlFlowStore hooked =
-        new MySqlFlowStore(pool, TABLES, hook, new RetryPolicy(2, Duration.ofMillis(1), Duration.ofMillis(5)));
+        new MySqlFlowStore(
+            pool,
+            TABLES,
+            hook,
+            new RetryPolicy(2, Duration.ofMillis(1), Duration.ofMillis(5)),
+            TransactionObserver.NONE,
+            writes);
     hook.conflictsToThrow.set(5);
     String flowId = newFlowId();
     ExecutionException e =
@@ -363,6 +404,10 @@ public class MySqlFlowStoreIT {
     assertEquals(2, hook.runs.get());
     assertEquals(Optional.empty(), store.get(flowId).get());
     assertEquals("notCommitted CREATE null unknown=false", hook.events.get(hook.events.size() - 1));
+    FlowWriteEvent write = writes.single();
+    assertEquals(FlowWriteEvent.Outcome.RETRIES_EXHAUSTED, write.outcome());
+    assertEquals(2, write.attempts());
+    assertEquals(Map.of(FlowWriteEvent.RetryReason.DEADLOCK_OR_CERTIFICATION, 1), write.retries());
   }
 
   // ---------------- Rollbacks the database doesn't report ----------------
@@ -380,10 +425,15 @@ public class MySqlFlowStoreIT {
       Pool proxied = proxiedPool(proxy);
       try {
         RecordingObserver observer = new RecordingObserver();
-        MySqlFlowStore hooked = new MySqlFlowStore(proxied, TABLES, hook, RetryPolicy.DEFAULT, observer);
+        RecordingWriteObserver writes = new RecordingWriteObserver();
+        MySqlFlowStore hooked = new MySqlFlowStore(proxied, TABLES, hook, RetryPolicy.DEFAULT, observer, writes);
         assertEquals(1L, hooked.save(new FlowSave(flowId, "T", 0, Checkpoint.BEFORE_FLOW, null, new byte[0])).get());
         applied.get(30, TimeUnit.SECONDS);
         assertOutcomes(observer, TransactionEvent.Outcome.HIDDEN_ROLLBACK, TransactionEvent.Outcome.COMMITTED);
+        FlowWriteEvent write = writes.single();
+        assertEquals(FlowWriteEvent.Outcome.COMMITTED, write.outcome());
+        assertEquals(2, write.attempts());
+        assertEquals(Map.of(FlowWriteEvent.RetryReason.HIDDEN_ROLLBACK, 1), write.retries());
       } finally {
         await(proxied.close());
       }
@@ -452,12 +502,25 @@ public class MySqlFlowStoreIT {
                         tx.preparedQuery("SELECT 1 FROM " + FLOW + " WHERE flow_id = ? FOR UPDATE")
                             .execute(Tuple.of(write.write().flowId().equals(a) ? b : a)))
                 .mapEmpty();
-    MySqlFlowStore hooked = new MySqlFlowStore(pool, TABLES, crossing, RetryPolicy.DEFAULT);
+    RecordingWriteObserver writes = new RecordingWriteObserver();
+    MySqlFlowStore hooked =
+        new MySqlFlowStore(pool, TABLES, crossing, RetryPolicy.DEFAULT, TransactionObserver.NONE, writes);
     CompletableFuture<Long> first = hooked.save(new FlowSave(a, "T", 1, Checkpoint.BEFORE_STEP, null, new byte[0]));
     CompletableFuture<Long> second = hooked.save(new FlowSave(b, "T", 1, Checkpoint.BEFORE_STEP, null, new byte[0]));
     assertEquals(2L, first.get(30, TimeUnit.SECONDS));
     assertEquals(2L, second.get(30, TimeUnit.SECONDS));
     assertTrue(locked.get() >= 3, "one write ran again: " + locked.get());
+    // Both committed; the server's deadlock is a retry, by its reason, and each write's attempts add up
+    List<FlowWriteEvent> events = writes.events();
+    assertEquals(2, events.size(), events.toString());
+    int deadlocks = 0;
+    for (FlowWriteEvent event : events) {
+      assertEquals(FlowWriteEvent.Outcome.COMMITTED, event.outcome(), event.toString());
+      int retried = event.retries().values().stream().mapToInt(Integer::intValue).sum();
+      assertEquals(1 + retried, event.attempts(), event.toString());
+      deadlocks += event.retriesFor(FlowWriteEvent.RetryReason.DEADLOCK_OR_CERTIFICATION);
+    }
+    assertTrue(deadlocks >= 1, events.toString());
   }
 
   /**

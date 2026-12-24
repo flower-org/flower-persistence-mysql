@@ -281,6 +281,10 @@ public interface FlowStoreHook<R> {
    *  and are retried (nothing they acquired is real), nor for writes refused before the hook (a stale version, a
    *  duplicate create). */
   default void notCommitted(HookedWrite write, @Nullable R acquired, Throwable error, boolean outcomeUnknown) {}
+
+  /** Whether error, a write's failure, is this hook refusing it, e.g. ownership lost: a FlowStoreObserver then
+   *  reports REFUSED_BY_HOOK rather than FAILED. Changes nothing else. */
+  default boolean refused(Throwable error) { return false; }
 }
 
 /** A FlowWrite, with what the store knows about it. */
@@ -533,6 +537,27 @@ retried, which is fine since it's best effort. The expected conflicts are:
 - a save and a pick-up or release of the same Flow: they both write its `flocker_resource` row;
 - a create or pick-up and a heartbeat: they both write `ephemeral_node`. Retrying is correct; these are frequent
   enough that only acquiring transactions fence the node.
+
+### Observing writes
+
+Two levels, never added up. A `TransactionObserver` is told about each transaction attempt, labelled `store.save`.
+A `FlowStoreObserver` is told about each logical write, a `save` or a `fail`, once, with its final outcome, after
+the hook's `committed` or `notCommitted` and before the write's future completes:
+
+| Outcome | When |
+|---|---|
+| `COMMITTED` | committed |
+| `CONFLICT` | refused by the record: `FlowWriteConflictException` |
+| `REFUSED_BY_HOOK` | the hook's `inTransaction` failed, and its `refused` calls that a refusal, e.g. ownership lost; never a failure from before or after the hook |
+| `RETRIES_EXHAUSTED` | the last attempt rolled back for a retried reason, and the attempts ran out |
+| `OUTCOME_UNKNOWN` | `CommitOutcomeUnknownException`; never retried |
+| `INVALID` | refused before any attempt, e.g. an id the store can't hold; zero attempts |
+| `FAILED` | anything else, e.g. no connection, or a hook failing otherwise |
+
+The event carries its attempts and its retries by reason: `DEADLOCK_OR_CERTIFICATION` (1213, which alone doesn't
+tell the two apart), `SNAPSHOT_CONFLICT` (MariaDB's 1020) and `HIDDEN_ROLLBACK`. A rollback that ends the write,
+because the attempts ran out, isn't a retry. Latency counts from the call, preparing the checkpoint included. Without
+an observer, the store keeps no count and reads no clock.
 
 ### Reservations
 
