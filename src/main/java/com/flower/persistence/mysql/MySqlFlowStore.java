@@ -3,6 +3,7 @@ package com.flower.persistence.mysql;
 import com.flower.mysql.transactions.CommitOutcomeUnknownException;
 import com.flower.mysql.transactions.GuardedTransactions;
 import com.flower.mysql.transactions.HiddenRollbackException;
+import com.flower.mysql.transactions.TransactionObserver;
 import com.flower.persistence.Checkpoint;
 import com.flower.persistence.FlowFail;
 import com.flower.persistence.FlowSave;
@@ -120,7 +121,14 @@ public final class MySqlFlowStore implements FlowStore {
   private static final String COLUMNS =
       "flow_id, flow_type_name, `status`, `version`, `at`, execute_at, `checkpoint`, failure";
 
+  /**
+   * The operation label of the store's write transactions, as reported to a {@link TransactionObserver}: one event
+   * per attempt, a retried conflict included. Reads aren't reported.
+   */
+  public static final String OP_SAVE = "store.save";
+
   private final Pool pool;
+  private final TransactionObserver observer;
   private final FlowStoreTables tables;
   private final FlowStoreHook<?> hook;
   private final RetryPolicy retry;
@@ -148,7 +156,17 @@ public final class MySqlFlowStore implements FlowStore {
    * @param pool connections to the database; not closed by the store
    */
   public MySqlFlowStore(Pool pool, FlowStoreTables tables, FlowStoreHook<?> hook, RetryPolicy retry) {
+    this(pool, tables, hook, retry, TransactionObserver.NONE);
+  }
+
+  /**
+   * As {@link #MySqlFlowStore(Pool, FlowStoreTables, FlowStoreHook, RetryPolicy)}, reporting each write transaction's
+   * attempt to {@code observer}, labelled {@link #OP_SAVE}.
+   */
+  public MySqlFlowStore(
+      Pool pool, FlowStoreTables tables, FlowStoreHook<?> hook, RetryPolicy retry, TransactionObserver observer) {
     this.pool = Objects.requireNonNull(pool, "pool");
+    this.observer = Objects.requireNonNull(observer, "observer");
     this.tables = Objects.requireNonNull(tables, "tables");
     this.hook = Objects.requireNonNull(hook, "hook");
     this.retry = Objects.requireNonNull(retry, "retry");
@@ -232,7 +250,8 @@ public final class MySqlFlowStore implements FlowStore {
     AtomicReference<R> acquired = new AtomicReference<>();
     Future<Long> outcome;
     try {
-      outcome = GuardedTransactions.run(pool, tx -> body(tx, hook, write, values, hooked, acquired));
+      outcome =
+          GuardedTransactions.run(pool, OP_SAVE, observer, tx -> body(tx, hook, write, values, hooked, acquired));
     } catch (RuntimeException e) {
       outcome = Future.failedFuture(e);
     }

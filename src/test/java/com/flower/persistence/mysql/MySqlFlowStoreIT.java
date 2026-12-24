@@ -20,7 +20,9 @@ import com.flower.conf.Transition;
 import com.flower.engine.Flower;
 import com.flower.mysql.transactions.FaultProxy;
 import com.flower.mysql.transactions.HiddenRollbackException;
+import com.flower.mysql.transactions.RecordingObserver;
 import com.flower.mysql.transactions.TestDatabases;
+import com.flower.mysql.transactions.TransactionEvent;
 import com.flower.persistence.Checkpoint;
 import com.flower.persistence.ExecutionContext;
 import com.flower.persistence.FlowFail;
@@ -316,7 +318,8 @@ public class MySqlFlowStoreIT {
   @Test
   void conflictsAreRetriedFromTheStart() throws Exception {
     RecordingHook hook = new RecordingHook();
-    MySqlFlowStore hooked = new MySqlFlowStore(pool, TABLES, hook, RetryPolicy.DEFAULT);
+    RecordingObserver observer = new RecordingObserver();
+    MySqlFlowStore hooked = new MySqlFlowStore(pool, TABLES, hook, RetryPolicy.DEFAULT, observer);
     hook.conflictsToThrow.set(2);
     String flowId = newFlowId();
     assertEquals(1L, hooked.save(new FlowSave(flowId, "T", 0, Checkpoint.BEFORE_FLOW, null, new byte[0])).get());
@@ -327,6 +330,22 @@ public class MySqlFlowStoreIT {
     assertEquals("committed CREATE CREATE#3", hook.events.get(hook.events.size() - 1));
     assertEquals(1, hook.events.stream().filter(event -> event.startsWith("committed")).count());
     assertEquals(0, hook.events.stream().filter(event -> event.startsWith("notCommitted")).count());
+    // One event per attempt, the retried ones included
+    assertOutcomes(
+        observer,
+        TransactionEvent.Outcome.ROLLED_BACK,
+        TransactionEvent.Outcome.ROLLED_BACK,
+        TransactionEvent.Outcome.COMMITTED);
+  }
+
+  /** Each of {@code observer}'s events: a {@code store.save}, its connection given back, with these outcomes. */
+  private static void assertOutcomes(RecordingObserver observer, TransactionEvent.Outcome... outcomes) {
+    List<TransactionEvent> events = observer.events();
+    assertEquals(List.of(outcomes), events.stream().map(TransactionEvent::outcome).toList(), events.toString());
+    for (TransactionEvent event : events) {
+      assertEquals(MySqlFlowStore.OP_SAVE, event.operation(), event.toString());
+      assertEquals(TransactionEvent.ConnectionDisposition.RETURNED, event.connection(), event.toString());
+    }
   }
 
   @Test
@@ -360,9 +379,11 @@ public class MySqlFlowStoreIT {
       CompletableFuture<Void> applied = proxy.arm(FaultProxy.Fault.HIDDEN_ROLLBACK, "INSERT INTO " + MARKER);
       Pool proxied = proxiedPool(proxy);
       try {
-        MySqlFlowStore hooked = new MySqlFlowStore(proxied, TABLES, hook, RetryPolicy.DEFAULT);
+        RecordingObserver observer = new RecordingObserver();
+        MySqlFlowStore hooked = new MySqlFlowStore(proxied, TABLES, hook, RetryPolicy.DEFAULT, observer);
         assertEquals(1L, hooked.save(new FlowSave(flowId, "T", 0, Checkpoint.BEFORE_FLOW, null, new byte[0])).get());
         applied.get(30, TimeUnit.SECONDS);
+        assertOutcomes(observer, TransactionEvent.Outcome.HIDDEN_ROLLBACK, TransactionEvent.Outcome.COMMITTED);
       } finally {
         await(proxied.close());
       }
