@@ -683,6 +683,16 @@ How flower-cluster implements the above, where the design left it open:
   `MySqlFlowStore.getForUpdate(tx, flowKey)` (added to flower-persistence-mysql), in the pick-up's transaction,
   after `tryLockLeaf`, and checks it's RUNNING with the reserved FlowId. `tryLockLeaf` doesn't look for children: a
   Flow's resource has none until child Flows (H6), whose parents pick-up must then lock with `lockResource`.
+- **Acquisition concurrency.** By default pick-up starts an acquisition for every candidate it reserves, without
+  waiting for any, up to its capacity. `maxConcurrentAcquisitions(n)` keeps at most `n` outstanding, over all of a
+  round's pages, as a sliding window (`AcquisitionWindow`): when one ends, whatever its outcome, the next candidate is
+  tried. It never blocks a thread, and doesn't wait for an acquired Flow to run. A candidate is reserved only when
+  its turn comes, and the next page is read only once the last is used up. An acquisition that didn't get its Flow
+  gives its capacity back within the round; one whose outcome is unknown doesn't, as it may hold it. Without a
+  limit, each one tried uses capacity until the next round. A round with a limit stops early if the executor shuts down, or
+  its node is lost or replaced, and always ends only after its outstanding acquisitions, so rounds never overlap. The transactions,
+  fencing and SQL are the same with and without a limit. With a low limit and a large page, candidates get stale
+  before their turn.
 - **Recovery and release.** One path for every release: `settle(reservation)` releases the reservation's token, if
   any, once, then removes the reservation. A release is retried with the same token, up to `releaseAttempts`, on
   any failure but `OwnershipLostException` or `NoSuchElementException` (nothing to release). After that, the
