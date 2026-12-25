@@ -670,7 +670,9 @@ How flower-cluster implements the above, where the design left it open:
 - **A final first write** (a `fail` before any save) only fences the node: there's no resource to delete.
 - **Pick-up** reads candidates in a total order, by due time (none first), then `flow_key`. It reads them a page
   at a time (`pickUpPageSize`), each page continuing from where the last one ended (keyset pagination). It goes on
-  until its capacity is filled or a page comes back short. Candidates it skips don't use capacity, so a Flow
+  until its capacity is filled or a page comes back short. Within a page it tries them in random order, so that
+  executors polling together don't race for the same Flows one by one. Due order therefore holds between pages,
+  not within one: with less capacity than a page, a later Flow of the page may go first. Candidates it skips don't use capacity, so a Flow
   deferred here can't hide the ones after it. It skips a Flow that is reserved, that couldn't be resumed here
   recently, or that an execution of this process still runs. The acquisition reads the row with
   `MySqlFlowStore.getForUpdate(tx, flowKey)` (added to flower-persistence-mysql), in the pick-up's transaction,
@@ -687,7 +689,7 @@ How flower-cluster implements the above, where the design left it open:
   skips it while this process has an execution of it that hasn't ended, as it counts its live executions per
   FlowId.
 - **Capacity** (open question 1): pick-up stops at `maxRunning` reservations; `start` doesn't. Candidates are
-  ordered by `execute_at`.
+  read ordered by `execute_at`, and tried in random order within a page.
 - **Clustered FlowTypes** must be `@Persistent`: `build()` refuses one without a persistence mapping, as its Flows
   would run without being saved, owned or fenced. `start(flow)` accepts only the executor's own FlowTypes.
 - **Readiness.** `start()` completes once the node's listener has installed the node and its lock, not on Ephemra's
