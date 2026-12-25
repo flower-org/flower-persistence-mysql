@@ -673,11 +673,13 @@ How flower-cluster implements the above, where the design left it open:
 - **A final first write** (a `fail` before any save) only fences the node: there's no resource to delete.
 - **Pick-up** reads candidates in a total order, by due time (none first), then `flow_key`. It reads them a page at
   a time (`pickUpPageSize`), each page continuing from where the last one ended (keyset pagination). It goes on
-  until its capacity is filled or a page comes back short. Within a page it tries them in random order, so that
-  executors polling together don't race for the same Flows one by one. Due order therefore holds between pages, not
-  within one: with less capacity than a page, a later Flow of the page may go first. Candidates it skips don't use
-  capacity, so a Flow deferred here can't hide the ones after it. It skips a Flow that is reserved, that couldn't
-  be resumed here recently, or that an execution of this process still runs. The acquisition reads the row with
+  until its capacity is filled or a page comes back short. Within a page it tries them in random order by default, so that
+  executors polling together don't race for the same Flows one by one. Due order then holds between pages, not within
+  one: with less capacity than a page, a later Flow of the page may go first. `shufflePickUpPage(false)` tries them
+  in due order throughout. Which one contends less depends on the workload: in the one measured, 2,000 Flows due at
+  once, due order did. Paging, capacity, acquisition and fencing are the same in both. Candidates it skips don't use
+  capacity, so a Flow deferred here can't hide the ones after it. It skips a Flow that is reserved, that couldn't be
+  resumed here recently, or that an execution of this process still runs. The acquisition reads the row with
   `MySqlFlowStore.getForUpdate(tx, flowKey)` (added to flower-persistence-mysql), in the pick-up's transaction,
   after `tryLockLeaf`, and checks it's RUNNING with the reserved FlowId. `tryLockLeaf` doesn't look for children: a
   Flow's resource has none until child Flows (H6), whose parents pick-up must then lock with `lockResource`.
@@ -693,7 +695,7 @@ How flower-cluster implements the above, where the design left it open:
   skips it while this process has an execution of it that hasn't ended, as it counts its live executions per
   FlowId.
 - **Capacity** (open question 1): pick-up stops at `maxRunning` reservations; `start` doesn't. Candidates are
-  read ordered by `execute_at`, and tried in random order within a page.
+  read ordered by `execute_at`, and tried in random order within a page unless `shufflePickUpPage(false)`.
 - **Clustered FlowTypes** must be `@Persistent`: `build()` refuses one without a persistence mapping, as its Flows
   would run without being saved, owned or fenced. `start(flow)` accepts only the executor's own FlowTypes.
 - **Readiness.** `start()` completes once the node's listener has installed the node and its lock, not on Ephemra's
