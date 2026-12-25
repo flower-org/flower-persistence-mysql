@@ -693,6 +693,11 @@ How flower-cluster implements the above, where the design left it open:
   its node is lost or replaced, and always ends only after its outstanding acquisitions, so rounds never overlap. The transactions,
   fencing and SQL are the same with and without a limit. With a low limit and a large page, candidates get stale
   before their turn.
+- **Refreshing candidates.** `refreshCandidatesAfter(k)`, off by default and only with a limit, ends a page once `k` of
+  its candidates were tried, and reads it again from where it started. Those left are in it again, but for the Flows
+  taken since. The round remembers the `flow_key`s it tried, and skips them: a Flow whose winner hasn't committed yet
+  still looks free. So each Flow is tried at most once a round. A page with none left to try is used up, and the
+  cursor moves on after its last row, so Flows skipped here can't hide the ones after them. The SQL is the same.
 - **Recovery and release.** One path for every release: `settle(reservation)` releases the reservation's token, if
   any, once, then removes the reservation. A release is retried with the same token, up to `releaseAttempts`, on
   any failure but `OwnershipLostException` or `NoSuchElementException` (nothing to release). After that, the
