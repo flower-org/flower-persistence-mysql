@@ -325,23 +325,23 @@ surrogate is sent as `?`, and would match another FlowType.
 
 ## Transactions
 
-Row locks are taken in this order. It's F-Locker's actual order (`lockResource` and `tryLockLeaf`
-read the lock row in share mode, through `requireLock`, before locking resource rows), with the other modules' tables
-placed around it:
+Row locks are taken in this order. It's F-Locker's actual order (`tryLockLeaf` and `createLockedLeaf` write the
+resource row, whose foreign key then locks the lock's row in share mode), with the other modules' tables placed
+around it:
 
 | Transaction | Order |
 |---|---|
 | Submission | `flower_flow` (new row) |
-| Pick-up | `flocker_lock` (share) → `flocker_resource` (a new row, if the Flow was never acquired) → `flower_flow` |
+| Pick-up | `flocker_resource` (a new row, if the Flow was never acquired) → `flocker_lock` (share, by the foreign key) → `flower_flow` |
 | Save, final write | `flocker_resource` → `flower_flow` |
 | Release | `flocker_resource` |
 | Ephemra delete hook | `ephemeral_node` (Ephemra's) → `cluster_executor_node` → `flocker_resource` (`unlockAll`) → `flocker_lock` (`deleteLock`) |
 | Ephemra loss hook | `cluster_executor_node` → `flocker_resource` (`unlockAll`) → `flocker_lock` (`deleteLock`); Ephemra doesn't lock the node row first |
 
-The delete and loss hooks take `flocker_lock` after `flocker_resource`, the opposite of a pick-up, and nothing
-serializes them before that: acquisitions don't lock the `ephemeral_node` row. So a hook can deadlock with an
-acquisition of the same process still in flight, which holds `flocker_lock` in share mode and waits for a resource
-row, or a gap of `idx_resource_lock`, that the hook holds, while the hook waits for `flocker_lock` exclusively.
+The delete and loss hooks take `flocker_lock` after `flocker_resource`, as a pick-up does, but not the same resource
+rows, and nothing serializes them before that: acquisitions don't lock the `ephemeral_node` row. So a hook can still
+deadlock with an acquisition of the same process in flight, which holds `flocker_lock` in share mode and waits for a
+gap of `idx_resource_lock` that the hook holds, while the hook waits for `flocker_lock` exclusively.
 InnoDB rolls one of them back, whole: the acquisition, which then owns nothing, or the hook, with the node's
 deletion if it's the voters', which a later sweep attempts again. The process stops starting acquisitions when it
 learns of the loss, before its loss hook runs, which leaves only ones already in flight. The loss hook isn't retried
@@ -434,11 +434,11 @@ flower-cluster, outside the store; it's the one query across modules.
 2. Per candidate: reserve the Flow ([Reservations](#reservations)), skipping it if it's reserved already; then one
    transaction, without an Ephemra fence, as F-Locker's lock stands for the node: every cleanup of the node deletes it
    (see "Acquiring" in [flower-cluster's README](../../flower-cluster/README.md)):
-   1. Take the resource. If the candidate has one: F-Locker `tryLockLeaf(tx, flowKey, lockId)`, which checks that the
-      lock exists, then locks the resource with one conditional `UPDATE` (empty if someone else locked it since, or
-      finished it). If it has none: `createLockedLeaf(tx, flowKey, lockId)`, which checks the lock too, then inserts
-      the resource already locked, at generation 1 (empty if someone else inserted it since). Empty is a lost claim,
-      an ordinary outcome. The generation is the tentative token's.
+   1. Take the resource. If the candidate has one: F-Locker `tryLockLeaf(tx, flowKey, lockId)`, which locks the
+      resource with one conditional `UPDATE` (empty if someone else locked it since, or finished it). If it has none:
+      `createLockedLeaf(tx, flowKey, lockId)`, which inserts the resource already locked, at generation 1 (empty if
+      someone else inserted it since). Empty is a lost claim, an ordinary outcome. If the lock is gone, the foreign
+      key refuses either write. The generation is the tentative token's.
    2. Read the `flower_flow` row (`FOR UPDATE`), and check that it has the FlowId and isn't final; after
       `createLockedLeaf`, also that it's still SUBMITTED.
 
@@ -473,8 +473,8 @@ the same Flow would start its generations over, and an old token could match aga
   and step 2.2 refuses it with an `IllegalStateException` if it gets there. The Flow stays as it is, for someone to look
   at. The status is what tells: a Flow is SUBMITTED until its first save, which needs its resource, fenced.
 - **An executor lost during the acquisition.** The inserted `lock_id` references the lock by the same foreign key as an
-  updated one, and `createLockedLeaf` reads the lock with the same locking read, so the cleanup and the acquisition
-  exclude each other as above.
+  updated one, and its check locks the lock's row the same way, so the cleanup and the acquisition exclude each other
+  as above.
 - **An acquisition rolled back** takes its resource with it, and the next one inserts it, again at generation 1. The
   rolled-back token was never published. If the first's outcome is unknown, its reservation keeps this process from
   trying again until recovery is done with that exact token, and other processes' tokens have other locks.
