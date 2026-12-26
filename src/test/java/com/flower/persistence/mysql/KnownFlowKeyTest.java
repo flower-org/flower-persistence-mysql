@@ -121,9 +121,7 @@ class KnownFlowKeyTest {
             "SET autocommit = 0",
             "BEGIN",
             "SAVEPOINT flower_tx_guard",
-            "SAVEPOINT flower_store_hook",
             HOOK,
-            "RELEASE SAVEPOINT flower_store_hook",
             UPDATE,
             "RELEASE SAVEPOINT flower_tx_guard",
             "COMMIT",
@@ -237,6 +235,20 @@ class KnownFlowKeyTest {
     assertEquals(List.of("notCommitted UPDATE token unknown=false"), told, "once, after the last attempt");
   }
 
+  /** The same, the update matching its row in what's a new transaction: found as the guard's savepoint is released. */
+  @Test
+  void aHiddenRollbackIsFoundThoughTheUpdateMatched() {
+    answers =
+        Map.of(
+            "RELEASE SAVEPOINT flower_tx_guard",
+            Answer.failed(new MySQLException("SAVEPOINT flower_tx_guard does not exist", 1305, "42000")));
+    assertInstanceOf(HiddenRollbackException.class, failure(store.save(save(6))));
+    assertEquals(2, database.statements.stream().filter(HOOK::equals).count(), "both attempts");
+    assertTrue(!database.statements.contains("COMMIT"), database.statements.toString());
+    assertEquals(FlowWriteEvent.Outcome.RETRIES_EXHAUSTED, observer.single().outcome());
+    assertEquals(List.of("notCommitted UPDATE token unknown=false"), told);
+  }
+
   @Test
   void aReasonThatCantBeReadFailsTheWrite() {
     MySQLException failed = new MySQLException("no", 1064, "42000");
@@ -264,14 +276,11 @@ class KnownFlowKeyTest {
         .toList();
   }
 
-  /** The statements between the guard's savepoint and its release or the ROLLBACK, without the hook's savepoint. */
+  /** The statements between the guard's savepoint and its release or the ROLLBACK. */
   private List<String> body() {
     List<String> all = statements();
     int release = all.indexOf("RELEASE SAVEPOINT flower_tx_guard");
-    return all.subList(all.indexOf("SAVEPOINT flower_tx_guard") + 1, release < 0 ? all.indexOf("ROLLBACK") : release)
-        .stream()
-        .filter(sql -> !sql.endsWith("flower_store_hook"))
-        .toList();
+    return all.subList(all.indexOf("SAVEPOINT flower_tx_guard") + 1, release < 0 ? all.indexOf("ROLLBACK") : release);
   }
 
   private static void assertConflict(String message, Throwable failure) {

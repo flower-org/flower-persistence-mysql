@@ -15,11 +15,10 @@ import javax.annotation.Nullable;
  * error 1213, a deadlock or a Galera certification conflict) is retried from the start, hook included.
  *
  * <p><b>Failures must propagate.</b> When a statement fails, the server may have rolled back the whole transaction
- * (a deadlock does), and statements after it would run outside it, each committing on its own. So a hook must fail
- * its future as soon as one of its statements fails, never recover from it and carry on, and must not begin,
- * commit or roll back transactions, or use savepoints. The store runs the hook after a savepoint, and releases it
- * after the hook: if the transaction was rolled back meanwhile, the release fails, and so does the write, but
- * that guards only the store's own statements, not further ones a hook ran.
+ * (a deadlock does), and statements after it would run outside it, seeing none of its writes. So a hook must fail its
+ * future as soon as one of its statements fails, never recover from it and carry on, and must not begin, commit or
+ * roll back transactions, use savepoints, or change autocommit. If the transaction was rolled back meanwhile, the
+ * transaction guard finds its savepoint gone, and the write fails, with nothing committed.
  *
  * @param <R> what a write acquires, if anything, e.g. an ownership token
  */

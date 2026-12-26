@@ -131,10 +131,6 @@ public final class MySqlFlowStore implements FlowStore {
   /** The latest due time a {@code DATETIME(3)} column holds. */
   static final Instant MAX_EXECUTE_AT = Instant.parse("9999-12-31T23:59:59.999Z");
 
-  /** Around the hook: see {@link #runHook}. */
-  private static final String SAVEPOINT = "SAVEPOINT flower_store_hook";
-  private static final String RELEASE_SAVEPOINT = "RELEASE SAVEPOINT flower_store_hook";
-
   private static final String COLUMNS =
       "flow_id, flow_type_name, `status`, `version`, `at`, execute_at, `checkpoint`, failure";
 
@@ -803,61 +799,39 @@ public final class MySqlFlowStore implements FlowStore {
   }
 
   /**
-   * Runs the hook between a savepoint and its release. If the server rolled the transaction back while the hook
-   * ran (e.g. a deadlock it recovered from, against its contract), the savepoint is gone with it: the release fails
-   * (error 1305), and so does the write, with {@link HiddenRollbackException}, instead of the store's own statements
-   * committing on their own, in what would be a new transaction. Retried like a conflict, as for a rollback on Galera
-   * the database didn't report.
+   * Runs the hook. If the server rolled the transaction back while it ran (e.g. a deadlock it recovered from, against
+   * its contract, or a rollback on Galera the database didn't report), the store's own statements still run, but can't
+   * commit: autocommit is off, and the guard's savepoint is gone with the transaction, which {@link
+   * GuardedTransactions} finds before it commits, or, if the store's update matches no row, before the reason is read.
+   * The write then fails with {@link HiddenRollbackException}, retried like a conflict.
    */
-  private <R> Future<Void> runHook(
+  private static <R> Future<Void> runHook(
       SqlConnection tx,
       FlowStoreHook<R> hook,
       HookedWrite write,
       AtomicReference<HookedWrite> hooked,
       AtomicReference<R> acquired,
       AtomicReference<Throwable> hookFailure) {
-    return tx.query(SAVEPOINT)
-        .execute()
-        .compose(
-            saved -> {
-              hooked.set(write);
-              Future<R> ran;
-              try {
-                ran =
-                    Objects.requireNonNull(hook.inTransaction(tx, write), "FlowStoreHook.inTransaction returned null");
-              } catch (VirtualMachineError e) {
-                throw e;
-              } catch (Throwable e) {
-                hookFailure.set(e);
-                return Future.failedFuture(e);
-              }
-              return ran.recover(
-                      error -> {
-                        hookFailure.set(error);
-                        return Future.failedFuture(error);
-                      })
-                  .compose(
-                      value -> {
-                        acquired.set(value);
-                        return tx.query(RELEASE_SAVEPOINT)
-                            .execute()
-                            .<Void>mapEmpty()
-                            .recover(error -> Future.failedFuture(savepointGone(error)));
-                      });
+    hooked.set(write);
+    Future<R> ran;
+    try {
+      ran = Objects.requireNonNull(hook.inTransaction(tx, write), "FlowStoreHook.inTransaction returned null");
+    } catch (VirtualMachineError e) {
+      throw e;
+    } catch (Throwable e) {
+      hookFailure.set(e);
+      return Future.failedFuture(e);
+    }
+    return ran.<Void>map(
+            value -> {
+              acquired.set(value);
+              return null;
+            })
+        .recover(
+            error -> {
+              hookFailure.set(error);
+              return Future.failedFuture(error);
             });
-  }
-
-  /**
-   * The hook's savepoint release failed: if the savepoint is gone (error 1305), and the hook didn't fail, the
-   * transaction was rolled back without the database reporting it, as {@link GuardedTransactions}' own savepoint
-   * would find later. A {@link HiddenRollbackException} then, retried like a conflict; otherwise {@code error}.
-   */
-  private static Throwable savepointGone(Throwable error) {
-    Throwable cause = unwrap(error);
-    boolean gone =
-        cause instanceof MySQLException
-            && ((MySQLException) cause).getErrorCode() == GuardedTransactions.ER_SP_DOES_NOT_EXIST;
-    return gone ? new HiddenRollbackException(cause) : error;
   }
 
   // ---------------- Reads ----------------

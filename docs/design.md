@@ -310,11 +310,12 @@ process.
 
 A hook's failures must propagate: as soon as one of its statements fails, its future fails. When a statement
 fails, the server may have rolled back the whole transaction (a deadlock does), and later statements would run
-outside it, each committing on its own. So a hook never recovers from a failed statement and carries on, and never
-begins, commits or rolls back transactions, or uses savepoints. As a guard, the store sets a savepoint before the
-hook and releases it after: if the transaction was rolled back meanwhile, the release fails (error 1305), and so
-does the write, rather than the store's update committing on its own. That guards the store's statements only, not
-further ones a misbehaving hook ran. Regression test: two saves whose hooks deadlock, the loser's hook recovering
+outside it, seeing none of its writes. So a hook never recovers from a failed statement and carries on, and never
+begins, commits or rolls back transactions, or uses savepoints. If the transaction was rolled back
+meanwhile, the guard's savepoint is gone with it: `GuardedTransactions` finds that (error 1305) before it commits, and
+the write fails, rather than the store's update committing on its own, as autocommit is off. One case isn't reported as a
+hidden rollback, nor retried: the store's update then timing out on a lock (error 1205), which fails the write as any
+lock timeout does. Regression test: two saves whose hooks deadlock, the loser's hook recovering
 from 1213; the loser fails, its record and its hook's writes stay as they were, and the winner commits.
 
 FlowIds that differ only in trailing spaces compare equal under `ascii_bin` (a PAD SPACE collation), so the store

@@ -512,37 +512,46 @@ public class MySqlFlowStoreIT {
   }
 
   /**
-   * Rolled back unseen once the hook's savepoint is released, so only the guard can tell: whether the update then
-   * matches its row or not, the write is retried, and the retry's result is the write's.
+   * Rolled back unseen before the hook, after its statement, or after the update: only the guard can tell. Whether the
+   * update matches its row or not, the write is retried, and the retry's result is the write's.
    */
   @Test
-  void aRollbackUnseenAfterTheHookIsRetried() throws Exception {
-    for (boolean stale : new boolean[] {false, true}) {
-      RecordingHook hook = new RecordingHook();
-      RecordingWriteObserver writes = new RecordingWriteObserver();
-      String flowId = created();
-      hook.knownKey = flowKey(flowId);
-      try (FaultProxy proxy = new FaultProxy(options.getHost(), options.getPort())) {
-        CompletableFuture<Void> applied =
-            proxy.arm(FaultProxy.Fault.HIDDEN_ROLLBACK, "RELEASE SAVEPOINT flower_store_hook");
-        Pool proxied = proxiedPool(proxy);
-        try {
-          MySqlFlowStore hooked =
-              new MySqlFlowStore(proxied, TABLES, hook, RetryPolicy.DEFAULT, TransactionObserver.NONE, writes);
-          if (stale) {
-            assertConflict("Flow " + flowId + " is at version 1, not 5", hooked.save(step(flowId, 5)));
-          } else {
-            assertEquals(2L, hooked.save(step(flowId, 1)).get(30, TimeUnit.SECONDS));
+  void aRollbackUnseenAroundTheHookIsRetried() throws Exception {
+    for (String after : List.of("SAVEPOINT flower_tx_guard", "INSERT INTO " + MARKER, "UPDATE " + FLOW + " SET")) {
+      for (boolean stale : new boolean[] {false, true}) {
+        String which = after + ", stale: " + stale;
+        RecordingHook hook = new RecordingHook();
+        RecordingObserver transactions = new RecordingObserver();
+        RecordingWriteObserver writes = new RecordingWriteObserver();
+        String flowId = created();
+        hook.knownKey = flowKey(flowId);
+        try (FaultProxy proxy = new FaultProxy(options.getHost(), options.getPort())) {
+          CompletableFuture<Void> applied = proxy.arm(FaultProxy.Fault.HIDDEN_ROLLBACK, after);
+          Pool proxied = proxiedPool(proxy);
+          try {
+            MySqlFlowStore hooked =
+                new MySqlFlowStore(proxied, TABLES, hook, RetryPolicy.DEFAULT, transactions, writes);
+            if (stale) {
+              assertConflict("Flow " + flowId + " is at version 1, not 5", hooked.save(step(flowId, 5)));
+            } else {
+              assertEquals(2L, hooked.save(step(flowId, 1)).get(30, TimeUnit.SECONDS), which);
+            }
+            applied.get(30, TimeUnit.SECONDS);
+            Row autocommit = await(proxied.query("SELECT @@autocommit").execute()).iterator().next();
+            assertEquals(1, autocommit.getInteger(0), which);
+          } finally {
+            await(proxied.close());
           }
-          applied.get(30, TimeUnit.SECONDS);
-        } finally {
-          await(proxied.close());
         }
+        assertOutcomes(
+            transactions,
+            TransactionEvent.Outcome.HIDDEN_ROLLBACK,
+            stale ? TransactionEvent.Outcome.ROLLED_BACK : TransactionEvent.Outcome.COMMITTED);
+        assertEquals(2, hook.runs.get(), "the hook ran again, in the retry: " + which);
+        assertEquals(Map.of(FlowWriteEvent.RetryReason.HIDDEN_ROLLBACK, 1), writes.single().retries(), which);
+        assertEquals(stale ? 1 : 2, store.get(flowId).get().orElseThrow().version(), which);
+        assertEquals(stale ? 0 : 1, markers().stream().filter(id -> id.startsWith(flowId)).count(), which);
       }
-      assertEquals(2, hook.runs.get(), "the hook ran again, in the retry");
-      assertEquals(Map.of(FlowWriteEvent.RetryReason.HIDDEN_ROLLBACK, 1), writes.single().retries());
-      assertEquals(stale ? 1 : 2, store.get(flowId).get().orElseThrow().version());
-      assertEquals(stale ? 0 : 1, markers().stream().filter(id -> id.startsWith(flowId)).count());
     }
   }
 
@@ -777,8 +786,8 @@ public class MySqlFlowStoreIT {
 
   /**
    * A hook that recovers from a deadlock, against its contract: the server rolled its transaction back, hook
-   * writes included, so the store's own update must not commit on its own. The savepoint around the hook is gone
-   * with the transaction: releasing it fails, and so does the write; the winner commits as usual.
+   * writes included, so the store's own update must not commit on its own. The guard's savepoint is gone with the
+   * transaction: releasing it fails, and so does the write; the winner commits as usual.
    */
   @Test
   void aHookSwallowingADeadlockFailsItsWrite() throws Exception {
@@ -820,6 +829,7 @@ public class MySqlFlowStoreIT {
         assertEquals(2L, write.get(30, TimeUnit.SECONDS));
         won.add(flowId);
       } catch (ExecutionException e) {
+        assertInstanceOf(HiddenRollbackException.class, e.getCause(), String.valueOf(e.getCause()));
         lost.add(flowId);
       }
     }
