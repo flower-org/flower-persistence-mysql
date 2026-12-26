@@ -20,9 +20,14 @@ public record HookedWrite(FlowWrite write, long flowKey, Kind kind) {
 
   /** What a write does to the record. */
   public enum Kind {
+    /**
+     * A new Flow stored without starting it, by {@code submit}: the row was inserted, SUBMITTED. No hook sees it, only
+     * a {@link FlowStoreObserver}.
+     */
+    SUBMIT,
     /** The first write ({@code expectedVersion} 0), not final: the row was just inserted, RUNNING. */
     CREATE,
-    /** A RUNNING record written over a RUNNING one. */
+    /** A RUNNING record written over a RUNNING one, or over a SUBMITTED one: a submitted Flow's first save. */
     UPDATE,
     /**
      * The write makes the record FINISHED or FAILED, by {@code save} or {@code fail}. Can be the first write too

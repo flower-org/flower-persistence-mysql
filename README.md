@@ -12,6 +12,8 @@ for (String statement : FlowStoreTables.DEFAULT.createStatements()) {
 FlowerPersistence.install(flower, new MySqlFlowStore(pool));
 ```
 
+- **Submissions** (`submit`) store a Flow before it runs, `SUBMITTED`: one autocommit `INSERT`, without a transaction,
+  hook or guard. A FlowId stored already fails with `FlowWriteConflictException`.
 - **Writes** are conditional on the record's version, and final records (FINISHED, FAILED) are never written again.
   A refused write fails with `FlowWriteConflictException`; one whose commit wasn't acknowledged with
   `CommitOutcomeUnknownException`.
@@ -20,7 +22,7 @@ FlowerPersistence.install(flower, new MySqlFlowStore(pool));
   doesn't report: on Galera, a conflict reported to a prepared statement's close is lost, and the COMMIT would
   succeed with nothing committed. The write then fails with `HiddenRollbackException`, retried like a conflict.
   `CommitOutcomeUnknownException` is flower-mysql-transactions' too.
-- **Hooks** (`FlowStoreHook`) run in each write's transaction. The default does nothing, which is enough for one
+- **Hooks** (`FlowStoreHook`) run in the transaction of each write but a submission. The default does nothing, which is enough for one
   process; flower-cluster uses a hook for ownership, with Ephemra and F-Locker.
 - **Table names** are configurable with `FlowStoreTables`, e.g. `FlowStoreTables.withPrefix("orders_")`.
 - **Times** are UTC, whatever the server's or session's time zone.

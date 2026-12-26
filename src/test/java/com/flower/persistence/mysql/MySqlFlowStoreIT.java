@@ -31,6 +31,7 @@ import com.flower.persistence.FlowFail;
 import com.flower.persistence.FlowSave;
 import com.flower.persistence.FlowStatus;
 import com.flower.persistence.FlowStore;
+import com.flower.persistence.FlowSubmission;
 import com.flower.persistence.FlowerPersistence;
 import com.flower.persistence.StoredFlow;
 import com.flower.persistence.anno.Persist;
@@ -221,6 +222,74 @@ public class MySqlFlowStoreIT {
     StoredFlow stored = store.get(flowId).get().orElseThrow();
     assertEquals(1, stored.version());
     assertEquals(FlowStatus.RUNNING, stored.status());
+    assertEquals(List.of(flowId), runningIds());
+  }
+
+  // ---------------- Submissions ----------------
+
+  /** Stored at version 1 with its initial state, no checkpoint; its first save continues from there. */
+  @Test
+  void aSubmittedFlowIsSavedAndFinished() throws Exception {
+    String flowId = newFlowId();
+    Instant due = Instant.parse("2026-12-20T10:15:30.123Z");
+    FlowSubmission submission = new FlowSubmission(flowId, "T", due, new byte[] {1, 2, 3});
+    assertEquals(1L, store.submit(submission).get());
+    StoredFlow stored = store.get(flowId).get().orElseThrow();
+    assertEquals(StoredFlow.submitted(submission), stored);
+    assertEquals(FlowStatus.SUBMITTED, stored.status());
+    assertEquals(List.of(stored), store.listRunning().get());
+
+    // Stored already, submitted again or created: refused, and unchanged
+    assertConflict(store.submit(new FlowSubmission(flowId, "T", null, new byte[] {9})));
+    assertConflict(store.save(new FlowSave(flowId, "T", 0, Checkpoint.BEFORE_FLOW, null, new byte[0])));
+    assertEquals(stored, store.get(flowId).get().orElseThrow());
+
+    FlowSave first = new FlowSave(flowId, "T", 1, Checkpoint.BEFORE_FLOW, null, new byte[] {4});
+    assertEquals(2L, store.save(first).get());
+    assertEquals(StoredFlow.saved(first), store.get(flowId).get().orElseThrow());
+    assertConflict(store.submit(submission));
+    assertEquals(3L, store.save(new FlowSave(flowId, "T", 2, Checkpoint.AFTER_FLOW, null, new byte[0])).get());
+    assertConflict(store.submit(submission));
+  }
+
+  @Test
+  void aSubmittedFlowCanFailBeforeItsFirstSave() throws Exception {
+    String flowId = newFlowId();
+    store.submit(new FlowSubmission(flowId, "T", null, new byte[0])).get();
+    assertEquals(2L, store.fail(new FlowFail(flowId, "T", 1, "broke", ExecutionContext.none())).get());
+    assertEquals(StoredFlow.failed(flowId, "T", 2, "broke"), store.get(flowId).get().orElseThrow());
+  }
+
+  /** Of many submitting the same FlowId at once, one does; none deadlocks its way past the retries. */
+  @Test
+  void aFlowIdIsSubmittedOnce() throws Exception {
+    for (int round = 0; round < 20; round++) {
+      String flowId = newFlowId();
+      List<CompletableFuture<Long>> submissions = new ArrayList<>();
+      for (int i = 0; i < 4; i++) {
+        submissions.add(store.submit(new FlowSubmission(flowId, "T", null, new byte[] {(byte) i})));
+      }
+      int stored = 0;
+      for (CompletableFuture<Long> submission : submissions) {
+        try {
+          submission.get(30, TimeUnit.SECONDS);
+          stored++;
+        } catch (ExecutionException e) {
+          assertInstanceOf(FlowWriteConflictException.class, e.getCause());
+        }
+      }
+      assertEquals(1, stored);
+    }
+  }
+
+  /** No hook runs, and the row is there, for other connections, once the submission completes. */
+  @Test
+  void aSubmissionRunsNoHook() throws Exception {
+    RecordingHook hook = new RecordingHook();
+    MySqlFlowStore hooked = new MySqlFlowStore(pool, TABLES, hook, RetryPolicy.DEFAULT);
+    String flowId = newFlowId();
+    hooked.submit(new FlowSubmission(flowId, "T", null, new byte[0])).get();
+    assertEquals(0, hook.runs.get());
     assertEquals(List.of(flowId), runningIds());
   }
 
@@ -643,6 +712,11 @@ public class MySqlFlowStoreIT {
 
     TrackingStore(FlowStore delegate) {
       this.delegate = delegate;
+    }
+
+    @Override
+    public CompletableFuture<Long> submit(FlowSubmission submission) {
+      return tracked(() -> delegate.submit(submission));
     }
 
     @Override

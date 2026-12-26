@@ -8,13 +8,14 @@ CREATE TABLE IF NOT EXISTS {flow} (
   -- Reserved for child Flows; NULL until then
   parent_flow_key BIGINT       NULL,
   flow_type_name  VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
-  -- FlowStatus: RUNNING, FINISHED, FAILED. Not an ENUM, so adding a value needs no table rebuild.
+  -- FlowStatus: SUBMITTED (stored, never started), RUNNING, FINISHED, FAILED. Not an ENUM, so adding a value needs no table rebuild.
   `status`        VARCHAR(16)  CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   `version`       BIGINT       NOT NULL,
-  -- Checkpoint name; NULL for records written by fail()
+  -- Checkpoint name; NULL for SUBMITTED Flows, and records written by fail()
   `at`            VARCHAR(32)  CHARACTER SET ascii COLLATE ascii_bin NULL,
-  -- When the checkpoint's Transition is due, UTC; only for checkpoints with one
+  -- When the checkpoint's Transition is due, UTC, for checkpoints with one; when a SUBMITTED Flow is due to start
   execute_at      DATETIME(3)  NULL,
+  -- The serialized checkpoint; for a SUBMITTED Flow, its serialized initial state
   `checkpoint`    MEDIUMBLOB   NULL,
   failure         TEXT CHARACTER SET utf8mb4 NULL,
   -- UTC

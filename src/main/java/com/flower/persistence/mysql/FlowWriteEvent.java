@@ -16,13 +16,13 @@ import javax.annotation.Nullable;
  *   <li>{@code flowTypeName}: the Flow's FlowType: a label, as FlowTypes are few
  *   <li>{@code flowId}: for logs only, never a metric label
  *   <li>{@code kind}: what the write does to the record
- *   <li>{@code checkpoint}: the checkpoint saved; null for a {@code fail}, which keeps none
+ *   <li>{@code checkpoint}: the checkpoint saved; null for a {@code submit} or a {@code fail}, which have none
  *   <li>{@code resultingStatus}: the record's status if the write committed
- *   <li>{@code attempts}: its transaction attempts; zero if it was invalid, and never tried
+ *   <li>{@code attempts}: its attempts, each a transaction, or a {@code submit}'s statement; zero if it was invalid, and never tried
  *   <li>{@code retries}: the attempts that rolled back and were retried, by reason; empty if none were. An attempt
  *       whose rollback ended the write, when its attempts ran out, isn't a retry: its reason is the outcome's
  *       {@code failure}
- *   <li>{@code latency}: from the call to {@code save} or {@code fail} to the outcome, on a monotonic clock: preparing
+ *   <li>{@code latency}: from the call to {@code submit}, {@code save} or {@code fail} to the outcome, on a monotonic clock: preparing
  *       the checkpoint, all attempts and all backoffs included
  *   <li>{@code failure}: why it failed, as the write's future fails; null if it committed
  * </ul>

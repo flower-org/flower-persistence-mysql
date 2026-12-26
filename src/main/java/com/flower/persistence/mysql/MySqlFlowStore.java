@@ -9,6 +9,7 @@ import com.flower.persistence.FlowFail;
 import com.flower.persistence.FlowSave;
 import com.flower.persistence.FlowStatus;
 import com.flower.persistence.FlowStore;
+import com.flower.persistence.FlowSubmission;
 import com.flower.persistence.FlowWrite;
 import com.flower.persistence.StoredFlow;
 import io.vertx.core.Future;
@@ -46,7 +47,8 @@ import javax.annotation.Nullable;
  * per Flow, in the table named by {@link FlowStoreTables} ({@code flower_flow} by default), which {@link
  * FlowStoreTables#createStatements()} creates.
  *
- * <p>Every write runs in a transaction of its own, conditional on the record's version and on it not being final.
+ * <p>{@link #submit} stores a new Flow without starting it, with a single {@code INSERT}. Every other write runs in a
+ * transaction of its own, conditional on the record's version and on it not being final.
  * A {@link FlowStoreHook} can add to the transaction, e.g. ownership checks; by default ({@link FlowStoreHook#NONE})
  * there are none, and only versions protect records, which is enough for one process. See
  * flower-persistence-mysql's docs/design.md.
@@ -54,6 +56,9 @@ import javax.annotation.Nullable;
  * <h2>Writes</h2>
  *
  * <ul>
+ *   <li>{@code submit} inserts the row at version 1, {@code SUBMITTED}, with the Flow's initial state in place of a
+ *       checkpoint. It's one autocommitted statement: no transaction around it, no hook, nothing read. So the pool's
+ *       connections must have {@code autocommit} on, as they do by default.
  *   <li>A first write ({@code expectedVersion} 0) inserts the row at version 1, then runs the hook. A Flow already
  *       stored fails it.
  *   <li>Other writes read the row's key (a plain read: it never changes), run the hook, then update the row where
@@ -154,6 +159,7 @@ public final class MySqlFlowStore implements FlowStore {
   private final FlowStoreHook<?> hook;
   private final RetryPolicy retry;
 
+  private final String submit;
   private final String insert;
   private final String selectForWrite;
   private final String update;
@@ -226,6 +232,10 @@ public final class MySqlFlowStore implements FlowStore {
     this.tables = Objects.requireNonNull(tables, "tables");
     this.hook = Objects.requireNonNull(hook, "hook");
     this.retry = Objects.requireNonNull(retry, "retry");
+    submit =
+        tables.render(
+            "INSERT INTO {flow} (flow_id, flow_type_name, `status`, `version`, execute_at, `checkpoint`, created_at,"
+                + " updated_at) VALUES (?, ?, 'SUBMITTED', 1, ?, ?, UTC_TIMESTAMP(3), UTC_TIMESTAMP(3))");
     insert =
         tables.render(
             "INSERT INTO {flow} (" + COLUMNS + ", created_at, updated_at) "
@@ -236,9 +246,10 @@ public final class MySqlFlowStore implements FlowStore {
         tables.render(
             "UPDATE {flow} SET `status` = ?, `version` = `version` + 1, `at` = ?, execute_at = ?, `checkpoint` = ?, "
                 + "failure = ?, updated_at = UTC_TIMESTAMP(3) "
-                + "WHERE flow_key = ? AND `version` = ? AND `status` = 'RUNNING' AND flow_type_name = ?");
+                + "WHERE flow_key = ? AND `version` = ? AND `status` IN ('SUBMITTED', 'RUNNING') "
+                + "AND flow_type_name = ?");
     selectOne = tables.render("SELECT " + COLUMNS + " FROM {flow} WHERE flow_id = ?");
-    selectRunning = tables.render("SELECT " + COLUMNS + " FROM {flow} WHERE `status` = 'RUNNING'");
+    selectRunning = tables.render("SELECT " + COLUMNS + " FROM {flow} WHERE `status` IN ('SUBMITTED', 'RUNNING')");
     selectByKeyForUpdate = tables.render("SELECT " + COLUMNS + " FROM {flow} WHERE flow_key = ? FOR UPDATE");
   }
 
@@ -247,6 +258,130 @@ public final class MySqlFlowStore implements FlowStore {
   }
 
   // ---------------- Writes ----------------
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>One autocommitted {@code INSERT}: the {@link FlowStoreHook} isn't run, as nobody owns the Flow yet. A FlowId
+   * stored already fails it with {@link FlowWriteConflictException}. A lost connection after it was sent fails it
+   * with {@link CommitOutcomeUnknownException}: the Flow may be stored; submitting it again with the same FlowId
+   * stores it at most once. Reported to the {@link FlowStoreObserver} as a {@link HookedWrite.Kind#SUBMIT}, and not
+   * to the {@link TransactionObserver}, which is told of the guarded transactions.
+   */
+  @Override
+  public CompletableFuture<Long> submit(FlowSubmission submission) {
+    Tracking tracking = tracking();
+    byte[] initialState = submission.initialState();
+    Instant executeAt = submission.executeAt();
+    try {
+      validate(submission.flowId(), submission.flowTypeName());
+      validateColumns(submission.flowId(), executeAt, initialState.length);
+    } catch (IllegalArgumentException e) {
+      if (tracking != null) {
+        report(submission, tracking, FlowWriteEvent.Outcome.INVALID, e);
+      }
+      return CompletableFuture.failedFuture(e);
+    }
+    CompletableFuture<Long> result = new CompletableFuture<>();
+    submit(
+        submission,
+        executeAt == null ? null : toDb(executeAt),
+        Buffer.buffer(initialState),
+        1,
+        tracking,
+        result);
+    return result;
+  }
+
+  private void submit(
+      FlowSubmission submission,
+      @Nullable LocalDateTime executeAt,
+      Buffer initialState,
+      int attempt,
+      @Nullable Tracking tracking,
+      CompletableFuture<Long> result) {
+    if (tracking != null) {
+      tracking.attempts = attempt;
+    }
+    insertSubmitted(
+            Tuple.tuple()
+                .addString(submission.flowId())
+                .addString(submission.flowTypeName())
+                .addValue(executeAt)
+                .addValue(initialState))
+        .onComplete(
+            done -> {
+              if (done.succeeded()) {
+                if (tracking != null) {
+                  report(submission, tracking, FlowWriteEvent.Outcome.COMMITTED, null);
+                }
+                result.complete(1L);
+                return;
+              }
+              Throwable error = done.cause();
+              FlowWriteEvent.RetryReason reason = retryReason(error);
+              if (reason != null && attempt < retry.maxAttempts()) {
+                if (tracking != null) {
+                  tracking.retries.merge(reason, 1, Integer::sum);
+                }
+                CompletableFuture.delayedExecutor(retry.backoffMillis(attempt), TimeUnit.MILLISECONDS)
+                    .execute(
+                        () -> submit(submission, executeAt, initialState, attempt + 1, tracking, result));
+                return;
+              }
+              FlowWriteEvent.Outcome outcome;
+              if (error instanceof CommitOutcomeUnknownException) {
+                outcome = FlowWriteEvent.Outcome.OUTCOME_UNKNOWN;
+              } else if (reason != null) {
+                outcome = FlowWriteEvent.Outcome.RETRIES_EXHAUSTED;
+              } else if (isDuplicate(error)) {
+                outcome = FlowWriteEvent.Outcome.CONFLICT;
+                error =
+                    new FlowWriteConflictException(
+                        "Flow " + submission.flowId() + " is stored already: it can't be submitted");
+              } else {
+                outcome = FlowWriteEvent.Outcome.FAILED;
+              }
+              if (tracking != null) {
+                report(submission, tracking, outcome, error);
+              }
+              result.completeExceptionally(error);
+            });
+  }
+
+  /**
+   * The {@code INSERT}, committed with it. Without a connection it was never sent; answered with an error, it rolled
+   * back; otherwise its outcome is unknown.
+   */
+  private Future<Void> insertSubmitted(Tuple values) {
+    Future<SqlConnection> checkout;
+    try {
+      checkout = pool.getConnection();
+    } catch (RuntimeException e) {
+      checkout = Future.failedFuture(e);
+    }
+    return checkout.compose(
+        connection -> {
+          Future<Void> inserted;
+          try {
+            inserted =
+                connection
+                    .preparedQuery(submit)
+                    .execute(values)
+                    .<Void>mapEmpty()
+                    .recover(
+                        error ->
+                            Future.failedFuture(
+                                GuardedTransactions.isKnownRollback(error)
+                                    ? error
+                                    : new CommitOutcomeUnknownException(error)));
+          } catch (RuntimeException e) {
+            inserted = Future.failedFuture(e);
+          }
+          // Given back whatever happened; failing to changes nothing about the INSERT
+          return inserted.eventually(() -> connection.close().recover(ignored -> Future.succeededFuture()));
+        });
+  }
 
   @Override
   public CompletableFuture<Long> save(FlowSave save) {
@@ -438,36 +573,53 @@ public final class MySqlFlowStore implements FlowStore {
   private void report(
       FlowWrite write, Tracking tracking, FlowWriteEvent.Outcome outcome, @Nullable Throwable failure) {
     report(
-        write,
-        tracking.attempts,
-        tracking.retries,
-        Duration.ofNanos(Math.max(0, System.nanoTime() - tracking.started)),
+        write.flowTypeName(),
+        write.flowId(),
+        HookedWrite.Kind.of(write),
+        write instanceof FlowSave ? ((FlowSave) write).at() : null,
+        write.status(),
+        tracking,
+        outcome,
+        failure);
+  }
+
+  private void report(
+      FlowSubmission submission, Tracking tracking, FlowWriteEvent.Outcome outcome, @Nullable Throwable failure) {
+    report(
+        submission.flowTypeName(),
+        submission.flowId(),
+        HookedWrite.Kind.SUBMIT,
+        null,
+        FlowStatus.SUBMITTED,
+        tracking,
         outcome,
         failure);
   }
 
   /** Tells the write observer, contained: an exception it throws changes nothing. */
   private void report(
-      FlowWrite write,
-      int attempts,
-      Map<FlowWriteEvent.RetryReason, Integer> retries,
-      Duration latency,
+      String flowTypeName,
+      String flowId,
+      HookedWrite.Kind kind,
+      @Nullable Checkpoint checkpoint,
+      FlowStatus resultingStatus,
+      Tracking tracking,
       FlowWriteEvent.Outcome outcome,
       @Nullable Throwable failure) {
+    Duration latency = Duration.ofNanos(Math.max(0, System.nanoTime() - tracking.started));
     try {
-      FlowWriteEvent event =
+      writeObserver.onWrite(
           new FlowWriteEvent(
-              write.flowTypeName(),
-              write.flowId(),
-              HookedWrite.Kind.of(write),
-              write instanceof FlowSave ? ((FlowSave) write).at() : null,
-              write.status(),
+              flowTypeName,
+              flowId,
+              kind,
+              checkpoint,
+              resultingStatus,
               outcome,
-              attempts,
-              retries,
+              tracking.attempts,
+              tracking.retries,
               latency,
-              failure);
-      writeObserver.onWrite(event);
+              failure));
     } catch (VirtualMachineError e) {
       throw e;
     } catch (Throwable e) {
@@ -585,7 +737,7 @@ public final class MySqlFlowStore implements FlowStore {
 
   @Nullable
   static String refusal(FlowWrite write, String storedType, String storedStatus, long storedVersion) {
-    if (!FlowStatus.RUNNING.name().equals(storedStatus)) {
+    if (FlowStatus.valueOf(storedStatus).isFinal()) {
       return "Flow " + write.flowId() + " is " + storedStatus + ": final records aren't written again";
     }
     if (storedVersion != write.expectedVersion()) {
@@ -706,6 +858,16 @@ public final class MySqlFlowStore implements FlowStore {
     long version = row.getLong("version");
     FlowStatus status = FlowStatus.valueOf(row.getString("status"));
     String at = row.getString("at");
+    if (status == FlowStatus.SUBMITTED) {
+      LocalDateTime startAt = row.getLocalDateTime("execute_at");
+      Buffer initialState = row.getBuffer("checkpoint");
+      if (at != null || initialState == null) {
+        throw new IllegalStateException(
+            "Flow " + flowId + " is SUBMITTED, " + (at != null ? "but saved at " + at : "without its initial state"));
+      }
+      return StoredFlow.submitted(
+          flowId, flowTypeName, version, startAt == null ? null : fromDb(startAt), initialState.getBytes());
+    }
     if (at == null) {
       String failure = row.getString("failure");
       if (status != FlowStatus.FAILED) {
@@ -736,12 +898,15 @@ public final class MySqlFlowStore implements FlowStore {
   // ---------------- Helpers ----------------
 
   static void validate(FlowWrite write) {
-    if (!isValidFlowId(write.flowId())) {
+    validate(write.flowId(), write.flowTypeName());
+  }
+
+  static void validate(String flowId, String typeName) {
+    if (!isValidFlowId(flowId)) {
       throw new IllegalArgumentException(
           "FlowIds must be nonempty ASCII, at most " + MAX_FLOW_ID + " characters, not ending in a space: '"
-              + abbreviate(write.flowId()) + "'");
+              + abbreviate(flowId) + "'");
     }
-    String typeName = write.flowTypeName();
     // utf8mb4_bin is PAD SPACE too: "T " would match the FlowType "T"
     if (typeName.isEmpty()
         || typeName.codePointCount(0, typeName.length()) > MAX_FLOW_TYPE_NAME
@@ -757,16 +922,19 @@ public final class MySqlFlowStore implements FlowStore {
    * MySQL would cut a checkpoint that's too large, and store a due time out of range as zero, with only a warning.
    */
   static void validateSave(FlowSave save, int checkpointBytes) {
+    validateColumns(save.flowId(), save.executeAt(), checkpointBytes);
+  }
+
+  private static void validateColumns(String flowId, @Nullable Instant executeAt, int checkpointBytes) {
     if (checkpointBytes > MAX_CHECKPOINT_BYTES) {
       throw new IllegalArgumentException(
           "Checkpoints must be at most " + MAX_CHECKPOINT_BYTES + " bytes: " + checkpointBytes + " for Flow "
-              + save.flowId());
+              + flowId);
     }
-    Instant executeAt = save.executeAt();
     if (executeAt != null && (executeAt.isBefore(MIN_EXECUTE_AT) || executeAt.isAfter(MAX_EXECUTE_AT))) {
       throw new IllegalArgumentException(
           "Due times must be between " + MIN_EXECUTE_AT + " and " + MAX_EXECUTE_AT + ": " + executeAt + " for Flow "
-              + save.flowId());
+              + flowId);
     }
   }
 
