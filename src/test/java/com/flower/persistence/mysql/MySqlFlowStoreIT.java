@@ -38,7 +38,6 @@ import com.flower.persistence.anno.Persist;
 import com.flower.persistence.anno.Persistent;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
-import io.vertx.mysqlclient.MySQLBuilder;
 import io.vertx.mysqlclient.MySQLConnectOptions;
 import io.vertx.mysqlclient.MySQLException;
 import io.vertx.sqlclient.Pool;
@@ -90,13 +89,14 @@ public class MySqlFlowStoreIT {
     assumeTrue(host != null, "FLOWER_MYSQL_HOST not set");
     vertx = Vertx.vertx();
     options =
-        new MySQLConnectOptions()
-            .setHost(host)
-            .setPort(Integer.parseInt(env("FLOWER_MYSQL_PORT", "3306")))
-            .setDatabase(env("FLOWER_MYSQL_DATABASE", "flower"))
-            .setUser(env("FLOWER_MYSQL_USER", "flower"))
-            .setPassword(env("FLOWER_MYSQL_PASSWORD", "flower"));
-    pool = MySQLBuilder.pool().with(new PoolOptions().setMaxSize(4)).connectingTo(options).using(vertx).build();
+        TestDatabases.cachingStatements(
+            new MySQLConnectOptions()
+                .setHost(host)
+                .setPort(Integer.parseInt(env("FLOWER_MYSQL_PORT", "3306")))
+                .setDatabase(env("FLOWER_MYSQL_DATABASE", "flower"))
+                .setUser(env("FLOWER_MYSQL_USER", "flower"))
+                .setPassword(env("FLOWER_MYSQL_PASSWORD", "flower")));
+    pool = TestDatabases.pool().with(new PoolOptions().setMaxSize(4)).connectingTo(options).using(vertx).build();
     store = new MySqlFlowStore(pool, TABLES);
     sql("DROP TABLE IF EXISTS " + FLOW);
     sql("DROP TABLE IF EXISTS " + MARKER);
@@ -540,7 +540,7 @@ public class MySqlFlowStoreIT {
   }
 
   private static Pool proxiedPool(FaultProxy proxy) {
-    return MySQLBuilder.pool()
+    return TestDatabases.pool()
         .with(new PoolOptions().setMaxSize(2))
         .connectingTo(TestDatabases.proxied(options, proxy))
         .using(Objects.requireNonNull(vertx))

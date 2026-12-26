@@ -80,7 +80,7 @@ import javax.annotation.Nullable;
  *
  * <h2>Connections</h2>
  *
- * <p><b>Configure a connection idle timeout</b> ({@code MySQLConnectOptions.setIdleTimeout}). It's what bounds a
+ * <p><b>Configure a connection idle timeout</b> ({@code NetClientOptions.setIdleTimeout}). It's what bounds a
  * write whose commit acknowledgement is lost while the connection stays open: the connection is closed after the
  * timeout, and the write fails with {@link CommitOutcomeUnknownException}. Without it, the write, and the Flow
  * waiting for it, can hang until TCP gives up. The store adds no timer of its own: failing the future while the
@@ -180,7 +180,8 @@ public final class MySqlFlowStore implements FlowStore {
   /**
    * A store running {@code hook} in its write transactions, and retrying conflicts by {@code retry}.
    *
-   * @param pool connections to the database; not closed by the store
+   * @param pool connections to the database; not closed by the store. Configured by the caller, preferably with the
+   *     driver's prepared statement cache on: see "Connections" in the README
    */
   public MySqlFlowStore(Pool pool, FlowStoreTables tables, FlowStoreHook<?> hook, RetryPolicy retry) {
     this(pool, tables, hook, retry, TransactionObserver.NONE);

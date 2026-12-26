@@ -660,7 +660,7 @@ Release itself can have an unknown outcome; it's retried, with the same token, u
 release that committed makes the retry's fence fail, a no-op). Only then is the reservation removed.
 
 What bounds a commit whose acknowledgement is lost while the connection stays open is the connection's idle timeout
-(`MySQLConnectOptions.setIdleTimeout`), which deployments must configure: the connection closes, and the write fails
+(`NetClientOptions.setIdleTimeout`), which deployments must configure: the connection closes, and the write fails
 with `CommitOutcomeUnknownException`. The store deliberately has no timer of its own: failing the future while the
 transaction may still be alive would let recovery start under it. The idle timeout must be longer than the
 server's `innodb_lock_wait_timeout`, since it also ends a statement waiting for a row lock. Pool acquisition is
