@@ -40,6 +40,8 @@ public class FlowStoreTablesTest {
     String create = statements.get(0);
     assertTrue(create.startsWith("CREATE TABLE IF NOT EXISTS `it_flow` ("), create);
     assertTrue(create.contains("REFERENCES `it_flow` (flow_key)"), create);
+    assertTrue(
+        create.contains("KEY " + FlowStoreTables.DUE_INDEX + " (`status`, flow_type_name, execute_at)"), create);
     assertFalse(create.contains("{flow}"), create);
     assertFalse(create.contains("--"), create);
     assertFalse(create.contains("flower_flow"), create);

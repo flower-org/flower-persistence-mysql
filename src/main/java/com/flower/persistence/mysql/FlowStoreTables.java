@@ -25,6 +25,12 @@ public final class FlowStoreTables {
   /** The longest table name: 64 characters, less the {@code _ibfk_N} of a foreign key. */
   public static final int MAX_TABLE = 56;
 
+  /**
+   * The table's index on status, FlowType and due time, in that order, and then {@code flow_key}, as InnoDB adds the
+   * primary key: for a query that names it.
+   */
+  public static final String DUE_INDEX = "idx_status_type_due";
+
   private static final Pattern PART = Pattern.compile("[A-Za-z0-9_$]{1,64}");
   private static final String SCHEMA_RESOURCE = "flower-schema.sql";
 
