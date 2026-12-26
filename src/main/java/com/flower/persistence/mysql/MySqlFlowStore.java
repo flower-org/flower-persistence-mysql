@@ -934,6 +934,16 @@ public final class MySqlFlowStore implements FlowStore {
           "FlowIds must be nonempty ASCII, at most " + MAX_FLOW_ID + " characters, not ending in a space: '"
               + abbreviate(flowId) + "'");
     }
+    requireValidFlowTypeName(typeName);
+  }
+
+  /**
+   * Checks a FlowType's name as every write does: e.g. for a query by FlowType, where the database would take an
+   * invalid name for another one.
+   *
+   * @throws IllegalArgumentException if no Flow of that type can be stored
+   */
+  public static void requireValidFlowTypeName(String typeName) {
     // utf8mb4_bin is PAD SPACE too: "T " would match the FlowType "T"
     if (typeName.isEmpty()
         || typeName.codePointCount(0, typeName.length()) > MAX_FLOW_TYPE_NAME
