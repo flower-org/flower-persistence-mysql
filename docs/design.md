@@ -410,11 +410,11 @@ the release reaches them.
 
 ### Final write
 
-As Save, with `kind = FINAL`; the hook calls F-Locker's generation-aware `deleteResource(tx, flowKey, lockId,
-generation)` instead of `fence` (it checks the same token). A resource
+As Save, with `kind = FINAL`; the hook calls F-Locker's `deleteStandalone(tx, flowKey, lockId, generation)`
+instead of `fence`: one `DELETE` that checks the same token. A resource
 already gone is ownership lost too. The record stays, FINISHED or FAILED, for
 `FlowStore.get`; the ownership is gone with the resource. Purging final records is a separate retention task.
-With child Flows (H6), a parent's resource can't be deleted while children exist (F-Locker deletes only leaves):
+With child Flows (H6), a parent's resource can't be deleted while children exist (the foreign keys refuse it):
 that's for the H6 design.
 
 ### Pick-up
