@@ -24,6 +24,7 @@ FlowerPersistence.install(flower, new MySqlFlowStore(pool));
   `CommitOutcomeUnknownException` is flower-mysql-transactions' too.
 - **Hooks** (`FlowStoreHook`) run in the transaction of each write but a submission. The default does nothing, which is enough for one
   process; flower-cluster uses a hook for ownership, with Ephemra and F-Locker.
+  A hook that knows the Flow's key (`flowKey`) saves the store a read before each write.
 - **Table names** are configurable with `FlowStoreTables`, e.g. `FlowStoreTables.withPrefix("orders_")`.
 - **Times** are UTC, whatever the server's or session's time zone.
 

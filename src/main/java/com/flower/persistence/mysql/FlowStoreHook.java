@@ -1,5 +1,6 @@
 package com.flower.persistence.mysql;
 
+import com.flower.persistence.FlowWrite;
 import io.vertx.core.Future;
 import io.vertx.sqlclient.SqlConnection;
 import javax.annotation.Nullable;
@@ -27,6 +28,24 @@ public interface FlowStoreHook<R> {
   FlowStoreHook<Void> NONE = (tx, write) -> Future.succeededFuture();
 
   /**
+   * The {@code flow_key} of the Flow {@code write} is for, if this hook knows it without asking the database, e.g. from
+   * the writing execution's ownership token; null, the default, if it doesn't. Saves the store reading the Flow's row
+   * before each write: it then runs {@link #inTransaction} at once, and updates the row with this key and the write's
+   * FlowId, both, so a key that isn't the Flow's writes nothing.
+   *
+   * <p>So with a key, a stale write is found only after the hook ran: a write both stale and refused by the hook fails
+   * with the hook's refusal, and one only stale is told to {@link #notCommitted}.
+   *
+   * <p>Knowing the key isn't owning the Flow: {@link #inTransaction} still checks that. Asked in each attempt, except of
+   * a first write ({@code expectedVersion} 0), whose row is only just inserted. Must not throw, block, or have effects;
+   * an exception fails the write.
+   */
+  @Nullable
+  default Long flowKey(FlowWrite write) {
+    return null;
+  }
+
+  /**
    * In a write's transaction, before the store updates the record; after inserting it, for a first write. Fails the
    * write by failing the future: the transaction then rolls back.
    *
@@ -46,8 +65,8 @@ public interface FlowStoreHook<R> {
    * The write didn't commit, after {@link #inTransaction} ran in its last attempt: it rolled back ({@code
    * outcomeUnknown} false), or its commit wasn't acknowledged, so it may or may not have committed ({@code
    * outcomeUnknown} true). Not called for attempts that roll back and are retried, nor for writes refused before
-   * the hook ran (e.g. a stale version). Called before the store's future fails. Must not throw or block; an
-   * exception is ignored.
+   * the hook ran: a duplicate create, or a stale version, unless {@link #flowKey} gave the key, as it's then found
+   * after. Called before the store's future fails. Must not throw or block; an exception is ignored.
    *
    * @param acquired what {@link #inTransaction} returned in the last attempt, if it completed: real only if the
    *     transaction committed. Recovery may verify and release exactly that, never something read back.

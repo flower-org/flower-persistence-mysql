@@ -30,6 +30,7 @@ import com.flower.persistence.ExecutionContext;
 import com.flower.persistence.FlowFail;
 import com.flower.persistence.FlowSave;
 import com.flower.persistence.FlowStatus;
+import com.flower.persistence.FlowWrite;
 import com.flower.persistence.FlowStore;
 import com.flower.persistence.FlowSubmission;
 import com.flower.persistence.FlowerPersistence;
@@ -40,6 +41,7 @@ import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.mysqlclient.MySQLConnectOptions;
 import io.vertx.mysqlclient.MySQLException;
+import io.vertx.sqlclient.ClosedConnectionException;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.PoolOptions;
 import io.vertx.sqlclient.Row;
@@ -225,6 +227,32 @@ public class MySqlFlowStoreIT {
     assertEquals(List.of(flowId), runningIds());
   }
 
+  /**
+   * Sent to the database, an unpaired surrogate becomes '?': refused, or it would match the FlowType "T?", whether the
+   * store or the database compares them. A valid character outside the Basic Multilingual Plane is a name like any.
+   */
+  @Test
+  void aMalformedFlowTypeNeverMatchesAnother() throws Exception {
+    RecordingHook hook = new RecordingHook();
+    MySqlFlowStore hooked = new MySqlFlowStore(pool, TABLES, hook, RetryPolicy.DEFAULT);
+    String flowId = newFlowId();
+    store.save(new FlowSave(flowId, "T?", 0, Checkpoint.BEFORE_FLOW, null, new byte[0])).get();
+    String valid = newFlowId();
+    String emoji = "T\uD83D\uDE00";
+    store.save(new FlowSave(valid, emoji, 0, Checkpoint.BEFORE_FLOW, null, new byte[0])).get();
+    for (boolean known : new boolean[] {false, true}) {
+      hook.knownKey = known ? flowKey(flowId) : null;
+      assertInvalid(hooked.save(new FlowSave(flowId, "T\uD800", 1, Checkpoint.BEFORE_STEP, null, new byte[0])));
+      hook.knownKey = known ? flowKey(valid) : null;
+      long version = known ? 2 : 1;
+      assertEquals(
+          version + 1,
+          hooked.save(new FlowSave(valid, emoji, version, Checkpoint.BEFORE_STEP, null, new byte[0])).get());
+    }
+    assertEquals(1, store.get(flowId).get().orElseThrow().version());
+    assertEquals(emoji, store.get(valid).get().orElseThrow().flowTypeName());
+  }
+
   // ---------------- Submissions ----------------
 
   /** Stored at version 1 with its initial state, no checkpoint; its first save continues from there. */
@@ -303,6 +331,14 @@ public class MySqlFlowStoreIT {
     volatile boolean fail;
     /** Whether its failures are refusals, as an ownership check's would be. */
     volatile boolean refuseWhenFailing;
+    /** The Flow's key, as an ownership token would give it; null for a hook that doesn't know it. */
+    @Nullable volatile Long knownKey;
+
+    @Override
+    @Nullable
+    public Long flowKey(FlowWrite write) {
+      return knownKey;
+    }
 
     @Override
     public Future<String> inTransaction(SqlConnection tx, HookedWrite write) {
@@ -407,6 +443,153 @@ public class MySqlFlowStoreIT {
     for (FlowWriteEvent event : writes.events()) {
       assertEquals(FlowWriteEvent.Outcome.CONFLICT, event.outcome(), event.toString());
       assertEquals(1, event.attempts());
+    }
+  }
+
+  // ---------------- A hook that knows the Flow's key ----------------
+
+  private static FlowSave step(String flowId, long version) {
+    return new FlowSave(flowId, "T", version, Checkpoint.BEFORE_STEP, null, new byte[] {7});
+  }
+
+  @Test
+  void aHookThatKnowsTheKeySeesTheSameWrites() throws Exception {
+    RecordingHook hook = new RecordingHook();
+    MySqlFlowStore hooked = new MySqlFlowStore(pool, TABLES, hook, RetryPolicy.DEFAULT);
+    String flowId = created();
+    long key = flowKey(flowId);
+    hook.knownKey = key;
+    assertEquals(2L, hooked.save(step(flowId, 1)).get());
+    assertArrayEquals(new byte[] {7}, store.get(flowId).get().orElseThrow().checkpoint());
+    assertEquals(3L, hooked.fail(new FlowFail(flowId, "T", 2, "e", ExecutionContext.none())).get());
+    assertEquals(
+        List.of(
+            "in UPDATE key=" + key, "committed UPDATE UPDATE#1",
+            "in FINAL key=" + key, "committed FINAL FINAL#2"),
+        hook.events);
+    assertEquals(FlowStatus.FAILED, store.get(flowId).get().orElseThrow().status());
+    assertEquals(List.of(flowId + "/1", flowId + "/2"), markers());
+  }
+
+  /** Found stale after the hook ran: its writes are undone, and the reason is as clear as before it. */
+  @Test
+  void aStaleWriteWithAKnownKeyUndoesTheHook() throws Exception {
+    RecordingHook hook = new RecordingHook();
+    RecordingWriteObserver writes = new RecordingWriteObserver();
+    MySqlFlowStore hooked =
+        new MySqlFlowStore(pool, TABLES, hook, RetryPolicy.DEFAULT, TransactionObserver.NONE, writes);
+    String flowId = created();
+    hook.knownKey = flowKey(flowId);
+    assertConflict("Flow " + flowId + " is at version 1, not 5", hooked.save(step(flowId, 5)));
+    assertEquals("notCommitted UPDATE UPDATE#1 unknown=false", hook.events.get(1));
+    store.fail(new FlowFail(flowId, "T", 1, "e", ExecutionContext.none())).get();
+    assertConflict(
+        "Flow " + flowId + " is FAILED: final records aren't written again", hooked.save(step(flowId, 2)));
+    assertEquals(List.of(), markers());
+    assertEquals(2, store.get(flowId).get().orElseThrow().version());
+    for (FlowWriteEvent event : writes.events()) {
+      assertEquals(FlowWriteEvent.Outcome.CONFLICT, event.outcome(), event.toString());
+      assertEquals(1, event.attempts());
+    }
+  }
+
+  /** The key of one Flow with the id of another, both at the version written: neither is. */
+  @Test
+  void aKeyOfAnotherFlowWritesNeither() throws Exception {
+    RecordingHook hook = new RecordingHook();
+    MySqlFlowStore hooked = new MySqlFlowStore(pool, TABLES, hook, RetryPolicy.DEFAULT);
+    String flowId = created();
+    String other = created();
+    StoredFlow before = store.get(flowId).get().orElseThrow();
+    StoredFlow otherBefore = store.get(other).get().orElseThrow();
+    hook.knownKey = flowKey(other);
+    ExecutionException e =
+        assertThrows(ExecutionException.class, () -> hooked.save(step(flowId, 1)).get(30, TimeUnit.SECONDS));
+    assertInstanceOf(IllegalStateException.class, e.getCause(), String.valueOf(e.getCause()));
+    assertEquals(before, store.get(flowId).get().orElseThrow());
+    assertEquals(otherBefore, store.get(other).get().orElseThrow());
+    assertEquals(List.of(), markers());
+  }
+
+  /**
+   * Rolled back unseen once the hook's savepoint is released, so only the guard can tell: whether the update then
+   * matches its row or not, the write is retried, and the retry's result is the write's.
+   */
+  @Test
+  void aRollbackUnseenAfterTheHookIsRetried() throws Exception {
+    for (boolean stale : new boolean[] {false, true}) {
+      RecordingHook hook = new RecordingHook();
+      RecordingWriteObserver writes = new RecordingWriteObserver();
+      String flowId = created();
+      hook.knownKey = flowKey(flowId);
+      try (FaultProxy proxy = new FaultProxy(options.getHost(), options.getPort())) {
+        CompletableFuture<Void> applied =
+            proxy.arm(FaultProxy.Fault.HIDDEN_ROLLBACK, "RELEASE SAVEPOINT flower_store_hook");
+        Pool proxied = proxiedPool(proxy);
+        try {
+          MySqlFlowStore hooked =
+              new MySqlFlowStore(proxied, TABLES, hook, RetryPolicy.DEFAULT, TransactionObserver.NONE, writes);
+          if (stale) {
+            assertConflict("Flow " + flowId + " is at version 1, not 5", hooked.save(step(flowId, 5)));
+          } else {
+            assertEquals(2L, hooked.save(step(flowId, 1)).get(30, TimeUnit.SECONDS));
+          }
+          applied.get(30, TimeUnit.SECONDS);
+        } finally {
+          await(proxied.close());
+        }
+      }
+      assertEquals(2, hook.runs.get(), "the hook ran again, in the retry");
+      assertEquals(Map.of(FlowWriteEvent.RetryReason.HIDDEN_ROLLBACK, 1), writes.single().retries());
+      assertEquals(stale ? 1 : 2, store.get(flowId).get().orElseThrow().version());
+      assertEquals(stale ? 0 : 1, markers().stream().filter(id -> id.startsWith(flowId)).count());
+    }
+  }
+
+  /**
+   * The connection lost after the update matched no row, before the reason is read: the write fails as that, neither a
+   * conflict nor retried, with nothing committed, and the store goes on with another connection.
+   */
+  @Test
+  void aConnectionLostBeforeTheReasonIsReadFailsTheWrite() throws Exception {
+    RecordingHook hook = new RecordingHook();
+    hook.refuseWhenFailing = true;
+    RecordingObserver transactions = new RecordingObserver();
+    RecordingWriteObserver writes = new RecordingWriteObserver();
+    String flowId = created();
+    hook.knownKey = flowKey(flowId);
+    try (FaultProxy proxy = new FaultProxy(options.getHost(), options.getPort())) {
+      Pool proxied = proxiedPool(proxy);
+      try {
+        MySqlFlowStore hooked =
+            new MySqlFlowStore(proxied, TABLES, hook, RetryPolicy.DEFAULT, transactions, writes);
+        // Held at the guard's check: once released it's answered, and the connection cut at the next command, the read
+        FaultProxy.Hold check = proxy.hold("ROLLBACK TO SAVEPOINT flower_tx_guard");
+        CompletableFuture<Long> stale = hooked.save(step(flowId, 5));
+        check.reached.get(30, TimeUnit.SECONDS);
+        proxy.down();
+        check.release();
+        ExecutionException e = assertThrows(ExecutionException.class, () -> stale.get(30, TimeUnit.SECONDS));
+        assertInstanceOf(ClosedConnectionException.class, e.getCause(), String.valueOf(e.getCause()));
+        FlowWriteEvent failed = writes.single();
+        assertEquals(FlowWriteEvent.Outcome.FAILED, failed.outcome());
+        assertEquals(1, failed.attempts());
+        assertEquals("notCommitted UPDATE UPDATE#1 unknown=false", hook.events.get(hook.events.size() - 1));
+        assertEquals(2, hook.events.size(), hook.events.toString());
+        assertEquals(
+            TransactionEvent.ConnectionDisposition.DISCARDED, transactions.events().get(0).connection());
+        assertEquals(1, store.get(flowId).get().orElseThrow().version());
+        assertEquals(List.of(), markers());
+
+        proxy.up();
+        assertEquals(2L, hooked.save(step(flowId, 1)).get(30, TimeUnit.SECONDS));
+        assertEquals(List.of(flowId + "/1"), markers());
+        Row autocommit = await(proxied.query("SELECT @@autocommit").execute()).iterator().next();
+        assertEquals(1, autocommit.getInteger(0));
+      } finally {
+        proxy.releaseHolds();
+        await(proxied.close());
+      }
     }
   }
 
@@ -785,6 +968,12 @@ public class MySqlFlowStoreIT {
       ids.add(stored.flowId());
     }
     return ids;
+  }
+
+  private static void assertConflict(String message, CompletableFuture<Long> write) {
+    ExecutionException e = assertThrows(ExecutionException.class, () -> write.get(30, TimeUnit.SECONDS));
+    assertInstanceOf(FlowWriteConflictException.class, e.getCause(), String.valueOf(e.getCause()));
+    assertEquals(message, e.getCause().getMessage());
   }
 
   private static void assertConflict(CompletableFuture<Long> write) {

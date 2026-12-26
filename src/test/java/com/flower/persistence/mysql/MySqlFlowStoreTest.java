@@ -59,6 +59,11 @@ public class MySqlFlowStoreTest {
     MySqlFlowStore.validate(new FlowSave(" i d", " T y", 0, Checkpoint.BEFORE_FLOW, null, new byte[0]));
     assertFalse(MySqlFlowStore.isValidFlowId("id "));
     // Counted in characters, as the column is
+    // Unpaired surrogates, which would be stored and compared as '?'; the pairs below are valid
+    for (String malformed : new String[] {"T\uD800", "\uDC00T", "T\uDE00\uD83D"}) {
+      FlowSave write = new FlowSave("f", malformed, 1, Checkpoint.BEFORE_STEP, null, new byte[0]);
+      assertThrows(IllegalArgumentException.class, () -> MySqlFlowStore.validate(write));
+    }
     MySqlFlowStore.validate(new FlowSave("f", "\uD83D\uDE00".repeat(MySqlFlowStore.MAX_FLOW_TYPE_NAME), 0,
         Checkpoint.BEFORE_FLOW, null, new byte[0]));
   }

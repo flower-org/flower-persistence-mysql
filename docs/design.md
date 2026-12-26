@@ -268,6 +268,10 @@ All times are UTC, independent of the server's and the session's `time_zone`: th
 /** Ownership checks in the store's transactions. All writes go through tx. Must not block. Must be re-runnable:
  *  a transaction that rolls back is retried from the start, hooks included. */
 public interface FlowStoreHook<R> {
+  /** The Flow's key, if the hook knows it without asking the database, e.g. from an ownership token: the store then
+   *  needn't read the row first. null if it doesn't. Not asked for a first write. */
+  @Nullable default Long flowKey(FlowWrite write) { return null; }
+
   /** In a write's transaction, before the store writes flower_flow (after inserting it, for a create). Fails the
    *  write by failing the future; the transaction then rolls back. Returns what the write acquired, if anything. */
   Future<R> inTransaction(SqlConnection tx, HookedWrite write);
@@ -279,8 +283,8 @@ public interface FlowStoreHook<R> {
    *  (outcomeUnknown true). acquired: what inTransaction returned, if it completed: tentative, since it's real only
    *  if the transaction committed. Recovery may verify and release exactly that, never something read back.
    *  Called only if inTransaction ran in the write's last attempt: not for attempts that roll back on a conflict
-   *  and are retried (nothing they acquired is real), nor for writes refused before the hook (a stale version, a
-   *  duplicate create). */
+   *  and are retried (nothing they acquired is real), nor for writes refused before the hook (a duplicate create,
+   *  or a stale version if flowKey gave no key). */
   default void notCommitted(HookedWrite write, @Nullable R acquired, Throwable error, boolean outcomeUnknown) {}
 
   /** Whether error, a write's failure, is this hook refusing it, e.g. ownership lost: a FlowStoreObserver then
@@ -315,7 +319,8 @@ from 1213; the loser fails, its record and its hook's writes stay as they were, 
 
 FlowIds that differ only in trailing spaces compare equal under `ascii_bin` (a PAD SPACE collation), so the store
 refuses FlowIds ending in a space, and FlowType names too (`utf8mb4_bin` is PAD SPACE as well): `"id "` would
-otherwise read, and write, the Flow `"id"`.
+otherwise read, and write, the Flow `"id"`. It refuses FlowType names that aren't valid Unicode as well: an unpaired
+surrogate is sent as `?`, and would match another FlowType.
 
 ## Transactions
 
@@ -376,13 +381,19 @@ flower-cluster's hook refuses it, as it would run without having been acquired.
 
 ### Save (UPDATE)
 
-Store: reads `flow_key` by `flow_id` (immutable, so a plain read is enough; cacheable), with the version and
-status, and refuses a write that's stale already, before running the hook. Then:
+The key comes from the hook: flower-cluster's takes it from the ownership token (`FlowStoreHook.flowKey`). For a hook
+that doesn't know it, the store first reads `flow_key` by `flow_id` (immutable, so a plain read is enough), with the
+version and status, and refuses a write that's stale already, before running the hook. Then:
 1. `hook.inTransaction(tx, UPDATE)`: F-Locker `fence(tx, flowKey, lockId, generation)` with the context's token.
    It fails with `OwnershipLostException` if the Flow was released or acquired again since, by anyone.
-2. `UPDATE flower_flow SET ... WHERE flow_key = ? AND version = ? AND status IN ('SUBMITTED',
-   'RUNNING')`; 0 rows fails.
+2. `UPDATE flower_flow SET ... WHERE flow_key = ? AND flow_id = ? AND version = ? AND status IN ('SUBMITTED',
+   'RUNNING') AND flow_type_name = ?`; 0 rows fails: `GuardedTransactions.failAfterCheck` first makes sure the
+   transaction is still there, undoing the hook's writes, then the store reads why, for the error.
 3. Commit.
+
+With the hook's key, ownership is checked before the version: a save both stale and without ownership is
+`REFUSED_BY_HOOK`, and one only stale is a `CONFLICT` whose hook ran, so its `notCommitted` is called. The hook's key
+and the write's FlowId must be the same Flow's; otherwise nothing is written.
 
 No Ephemra fence: if this process's node was deleted, its delete hook already ran `unlockAll`, which changed the
 generation, and F-Locker's fence catches that. Fencing only F-Locker keeps saves off the `ephemeral_node` row, which
@@ -399,7 +410,8 @@ the release reaches them.
 ### Final write
 
 As Save, with `kind = FINAL`; the hook calls F-Locker's generation-aware `deleteResource(tx, flowKey, lockId,
-generation)` instead of `fence` (it checks the same token). The record stays, FINISHED or FAILED, for
+generation)` instead of `fence` (it checks the same token). A resource
+already gone is ownership lost too. The record stays, FINISHED or FAILED, for
 `FlowStore.get`; the ownership is gone with the resource. Purging final records is a separate retention task.
 With child Flows (H6), a parent's resource can't be deleted while children exist (F-Locker deletes only leaves):
 that's for the H6 design.

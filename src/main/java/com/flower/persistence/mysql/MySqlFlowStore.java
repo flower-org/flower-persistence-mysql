@@ -61,8 +61,10 @@ import javax.annotation.Nullable;
  *       connections must have {@code autocommit} on, as they do by default.
  *   <li>A first write ({@code expectedVersion} 0) inserts the row at version 1, then runs the hook. A Flow already
  *       stored fails it.
- *   <li>Other writes read the row's key (a plain read: it never changes), run the hook, then update the row where
- *       the version is the expected one, the record isn't final, and the FlowType is the same.
+ *   <li>Other writes run the hook, then update the row where the key and the FlowId are the Flow's, the version is the
+ *       expected one, the record isn't final, and the FlowType is the same. The key is the hook's, if it knows it
+ *       ({@link FlowStoreHook#flowKey}); otherwise the row is read first (a plain read: the key never changes), and a
+ *       write that's stale already refused without running the hook.
  *   <li>{@code fail} keeps the error text, without a checkpoint. Error texts longer than {@value
  *       #MAX_FAILURE_CHARS} characters are cut, to fit a {@code TEXT} column.
  * </ul>
@@ -74,9 +76,9 @@ import javax.annotation.Nullable;
  * without the database reporting it, which {@link GuardedTransactions} detects ({@link HiddenRollbackException}).
  *
  * <p>FlowIds must be ASCII, at most {@value #MAX_FLOW_ID} characters, FlowType names at most {@value
- * #MAX_FLOW_TYPE_NAME} characters, checkpoints at most {@value #MAX_CHECKPOINT_BYTES} bytes, and due times within
- * {@code DATETIME}'s range (years 1000 to 9999): other writes fail with {@link IllegalArgumentException}, whatever
- * the server's {@code sql_mode}.
+ * #MAX_FLOW_TYPE_NAME} characters of valid Unicode, checkpoints at most {@value #MAX_CHECKPOINT_BYTES} bytes, and due
+ * times within {@code DATETIME}'s range (years 1000 to 9999): other writes fail with {@link
+ * IllegalArgumentException}, whatever the server's {@code sql_mode}.
  *
  * <h2>Connections</h2>
  *
@@ -247,7 +249,7 @@ public final class MySqlFlowStore implements FlowStore {
         tables.render(
             "UPDATE {flow} SET `status` = ?, `version` = `version` + 1, `at` = ?, execute_at = ?, `checkpoint` = ?, "
                 + "failure = ?, updated_at = UTC_TIMESTAMP(3) "
-                + "WHERE flow_key = ? AND `version` = ? AND `status` IN ('SUBMITTED', 'RUNNING') "
+                + "WHERE flow_key = ? AND flow_id = ? AND `version` = ? AND `status` IN ('SUBMITTED', 'RUNNING') "
                 + "AND flow_type_name = ?");
     selectOne = tables.render("SELECT " + COLUMNS + " FROM {flow} WHERE flow_id = ?");
     selectRunning = tables.render("SELECT " + COLUMNS + " FROM {flow} WHERE `status` IN ('SUBMITTED', 'RUNNING')");
@@ -690,14 +692,16 @@ public final class MySqlFlowStore implements FlowStore {
                 return runHook(tx, hook, new HookedWrite(write, flowKey, kind), hooked, acquired, hookFailure).map(1L);
               });
     }
+    Long knownKey = hook.flowKey(write);
+    if (knownKey != null) {
+      return hookThenUpdate(tx, hook, new HookedWrite(write, knownKey, kind), values, hooked, acquired, hookFailure);
+    }
     return tx.preparedQuery(selectForWrite)
         .execute(Tuple.of(write.flowId()))
         .compose(
             rows -> {
               if (rows.size() == 0) {
-                return Future.failedFuture(
-                    new FlowWriteConflictException(
-                        "Flow " + write.flowId() + " isn't stored, expected at version " + expectedVersion));
+                return Future.failedFuture(notStored(write));
               }
               Row row = rows.iterator().next();
               @Nullable String refusal = refusal(write, row);
@@ -705,29 +709,77 @@ public final class MySqlFlowStore implements FlowStore {
                 return Future.failedFuture(new FlowWriteConflictException(refusal));
               }
               long flowKey = row.getLong("flow_key");
-              return runHook(tx, hook, new HookedWrite(write, flowKey, kind), hooked, acquired, hookFailure)
-                  .compose(
-                      ignored ->
-                          tx.preparedQuery(update)
-                              .execute(
-                                  Tuple.tuple()
-                                      .addString(write.status().name())
-                                      .addValue(values.at)
-                                      .addValue(values.executeAt)
-                                      .addValue(values.checkpoint)
-                                      .addValue(values.failure)
-                                      .addLong(flowKey)
-                                      .addLong(expectedVersion)
-                                      .addString(write.flowTypeName())))
-                  .compose(
-                      updated ->
-                          updated.rowCount() == 1
-                              ? Future.succeededFuture(expectedVersion + 1)
-                              : Future.failedFuture(
-                                  new FlowWriteConflictException(
-                                      "Flow " + write.flowId() + " changed concurrently: no longer at version "
-                                          + expectedVersion + ", or final")));
+              return hookThenUpdate(
+                  tx, hook, new HookedWrite(write, flowKey, kind), values, hooked, acquired, hookFailure);
             });
+  }
+
+  /** Runs the hook, then updates the Flow's row, which must match: returns its new version. */
+  private <R> Future<Long> hookThenUpdate(
+      SqlConnection tx,
+      FlowStoreHook<R> hook,
+      HookedWrite hookedWrite,
+      Values values,
+      AtomicReference<HookedWrite> hooked,
+      AtomicReference<R> acquired,
+      AtomicReference<Throwable> hookFailure) {
+    FlowWrite write = hookedWrite.write();
+    return runHook(tx, hook, hookedWrite, hooked, acquired, hookFailure)
+        .compose(
+            ignored ->
+                tx.preparedQuery(update)
+                    .execute(
+                        Tuple.tuple()
+                            .addString(write.status().name())
+                            .addValue(values.at)
+                            .addValue(values.executeAt)
+                            .addValue(values.checkpoint)
+                            .addValue(values.failure)
+                            .addLong(hookedWrite.flowKey())
+                            .addString(write.flowId())
+                            .addLong(write.expectedVersion())
+                            .addString(write.flowTypeName())))
+        .compose(
+            updated ->
+                updated.rowCount() == 1
+                    ? Future.succeededFuture(write.expectedVersion() + 1)
+                    // The guard first checks that the transaction is still there, then undoes the hook's writes
+                    : GuardedTransactions.failAfterCheck(checked -> whyNotUpdated(checked, hookedWrite)));
+  }
+
+  /**
+   * Why {@code hookedWrite}'s update matched no row. The read is a plain one: a hook may have made the transaction read
+   * an older snapshot, where the row would still match, so finding no reason means a concurrent change.
+   */
+  private Future<Throwable> whyNotUpdated(SqlConnection tx, HookedWrite hookedWrite) {
+    FlowWrite write = hookedWrite.write();
+    return tx.preparedQuery(selectForWrite)
+        .execute(Tuple.of(write.flowId()))
+        .map(
+            rows -> {
+              if (rows.size() == 0) {
+                return notStored(write);
+              }
+              Row row = rows.iterator().next();
+              long flowKey = row.getLong("flow_key");
+              if (flowKey != hookedWrite.flowKey()) {
+                // Not a stale write: the hook named another Flow
+                return new IllegalStateException(
+                    "Flow " + write.flowId() + " has key " + flowKey + ", not " + hookedWrite.flowKey()
+                        + " as its FlowStoreHook says");
+              }
+              @Nullable String refusal = refusal(write, row);
+              return new FlowWriteConflictException(
+                  refusal != null
+                      ? refusal
+                      : "Flow " + write.flowId() + " changed concurrently: no longer at version "
+                          + write.expectedVersion() + ", or final");
+            });
+  }
+
+  private static FlowWriteConflictException notStored(FlowWrite write) {
+    return new FlowWriteConflictException(
+        "Flow " + write.flowId() + " isn't stored, expected at version " + write.expectedVersion());
   }
 
   /** Why the stored row refuses {@code write}, or null if it doesn't. The update checks the same, atomically. */
@@ -915,6 +967,11 @@ public final class MySqlFlowStore implements FlowStore {
       throw new IllegalArgumentException(
           "FlowType names must be nonempty, at most " + MAX_FLOW_TYPE_NAME + " characters, not ending in a space: '"
               + abbreviate(typeName) + "'");
+    }
+    // An unpaired surrogate is sent as '?': it would match the FlowType with a '?' there
+    if (!StandardCharsets.UTF_8.newEncoder().canEncode(typeName)) {
+      throw new IllegalArgumentException(
+          "FlowType names must be valid Unicode, without unpaired surrogates: '" + abbreviate(typeName) + "'");
     }
   }
 
