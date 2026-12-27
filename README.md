@@ -19,8 +19,8 @@ FlowerPersistence.install(flower, new MySqlFlowStore(pool));
   `CommitOutcomeUnknownException`.
 - **Conflicts** (MySQL error 1213: deadlocks, Galera certification conflicts) are retried by a `RetryPolicy`.
 - **Transactions** are flower-mysql-transactions' `GuardedTransactions`, guarded against a rollback the database
-  doesn't report: on Galera, a conflict reported to a prepared statement's close is lost, and the COMMIT would
-  succeed with nothing committed. The write then fails with `HiddenRollbackException`, retried like a conflict.
+  doesn't report: on PXC, a conflict reported to a prepared statement's close is lost, and the COMMIT would
+  succeed with nothing committed. MariaDB Galera reports it to the next command instead. The write then fails with `HiddenRollbackException`, retried like a conflict.
   `CommitOutcomeUnknownException` is flower-mysql-transactions' too.
 - **Hooks** (`FlowStoreHook`) run in the transaction of each write but a submission. The default does nothing, which is enough for one
   process; flower-cluster uses a hook for ownership, with Ephemra and F-Locker.

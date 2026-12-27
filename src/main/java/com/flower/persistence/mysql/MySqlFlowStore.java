@@ -870,7 +870,7 @@ public final class MySqlFlowStore implements FlowStore {
    * @return its record, or empty if there's no such row
    */
   public Future<Optional<StoredFlow>> getForUpdate(SqlConnection tx, long flowKey) {
-    if (tx.transaction() == null) {
+    if (!GuardedTransactions.inTransaction(tx)) {
       return Future.failedFuture(new IllegalStateException("The connection isn't in a transaction"));
     }
     return tx.preparedQuery(selectByKeyForUpdate)
@@ -911,7 +911,7 @@ public final class MySqlFlowStore implements FlowStore {
    *     from, SUBMITTED at its version
    */
   public Future<Long> saveFirstCheckpoint(SqlConnection tx, long flowKey, PreparedStart start) {
-    if (tx.transaction() == null) {
+    if (!GuardedTransactions.inTransaction(tx)) {
       return Future.failedFuture(new IllegalStateException("The connection isn't in a transaction"));
     }
     byte[] checkpoint = start.checkpoint();

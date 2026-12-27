@@ -107,6 +107,9 @@ final class ScriptedDatabase {
           if (!method.getName().equals("execute")) {
             return unexpected(method);
           }
+          if (type == Query.class && sql.contains(";")) {
+            return several(sql);
+          }
           statements.add(sql);
           if (args != null) {
             parameters.add((Tuple) args[0]);
@@ -116,6 +119,38 @@ final class ScriptedDatabase {
               ? Future.failedFuture(answer.failure())
               : Future.succeededFuture(rowSet(answer));
         });
+  }
+
+  /**
+   * A query of several statements, as the guard packs its own (FIX-11): each recorded and answered in turn, until one
+   * fails, which ends it. BEGIN, COMMIT and ROLLBACK are answered OK, as when Vert.x's transaction sent them.
+   */
+  private Future<RowSet<?>> several(String sql) {
+    Answer last = Answer.none();
+    for (String part : sql.split(";")) {
+      String statement = part.strip();
+      if (statement.isEmpty()) {
+        continue;
+      }
+      statements.add(statement);
+      switch (statement) {
+        case "BEGIN":
+          inTransaction = true;
+          last = Answer.none();
+          break;
+        case "COMMIT":
+        case "ROLLBACK":
+          inTransaction = false;
+          last = Answer.none();
+          break;
+        default:
+          last = script.apply(statement);
+          if (last.failure() != null) {
+            return Future.failedFuture(last.failure());
+          }
+      }
+    }
+    return Future.succeededFuture(rowSet(last));
   }
 
   private static RowSet<?> rowSet(Answer answer) {
