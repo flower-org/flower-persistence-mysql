@@ -183,6 +183,30 @@ class FlowStoreObserverTest {
     assertTrue(!event.latency().isNegative());
   }
 
+  /** By the checkpoint alone, the last step's Transition would be missed. */
+  @Test
+  void aFinalSaveInPlaceOfTheLastStepsHasItsTransition() throws Exception {
+    for (boolean merged : new boolean[] {true, false}) {
+      script(Future.succeededFuture(7L));
+      FlowSave last =
+          new FlowSave("f", "T", 6, Checkpoint.AFTER_FLOW, null, new byte[0], ExecutionContext.none(), merged);
+      store(FIVE_NOW).save(last).get(30, TimeUnit.SECONDS);
+    }
+    script(Future.succeededFuture(7L));
+    store(FIVE_NOW)
+        .save(new FlowSave("f", "T", 6, Checkpoint.AFTER_STEP_ITERATION, null, new byte[0]))
+        .get(30, TimeUnit.SECONDS);
+    assertEquals(
+        java.util.List.of(true, false, true),
+        observer.events().stream().map(FlowWriteEvent::hasTransition).toList());
+    // The constructor from before there were merged saves
+    FlowWriteEvent unmerged =
+        new FlowWriteEvent(
+            "T", "f", HookedWrite.Kind.FINAL, Checkpoint.AFTER_FLOW, FlowStatus.FINISHED,
+            FlowWriteEvent.Outcome.COMMITTED, 1, Map.of(), Duration.ZERO, null);
+    assertEquals(false, unmerged.hasTransition());
+  }
+
   @Test
   void aWriteCommittedAtOnceHasNoRetries() throws Exception {
     script(Future.succeededFuture(1L));

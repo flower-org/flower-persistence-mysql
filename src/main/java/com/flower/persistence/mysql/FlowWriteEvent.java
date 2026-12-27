@@ -17,6 +17,8 @@ import javax.annotation.Nullable;
  *   <li>{@code flowId}: for logs only, never a metric label
  *   <li>{@code kind}: what the write does to the record
  *   <li>{@code checkpoint}: the checkpoint saved; null for a {@code submit} or a {@code fail}, which have none
+ *   <li>{@code mergedTransition}: whether it's a final save made in place of the last step's, so it has that step's
+ *       Transition too; see {@link #hasTransition()}
  *   <li>{@code resultingStatus}: the record's status if the write committed
  *   <li>{@code attempts}: its attempts, each a transaction, or a {@code submit}'s statement; zero if it was invalid, and never tried
  *   <li>{@code retries}: the attempts that rolled back and were retried, by reason; empty if none were. An attempt
@@ -32,6 +34,7 @@ public record FlowWriteEvent(
     String flowId,
     HookedWrite.Kind kind,
     @Nullable Checkpoint checkpoint,
+    boolean mergedTransition,
     FlowStatus resultingStatus,
     Outcome outcome,
     int attempts,
@@ -46,6 +49,30 @@ public record FlowWriteEvent(
     Objects.requireNonNull(outcome, "outcome");
     Objects.requireNonNull(latency, "latency");
     retries = retries.isEmpty() ? Map.of() : Collections.unmodifiableMap(new EnumMap<>(retries));
+  }
+
+  /** An event of a write that isn't a final save made in place of the last step's. */
+  public FlowWriteEvent(
+      String flowTypeName,
+      String flowId,
+      HookedWrite.Kind kind,
+      @Nullable Checkpoint checkpoint,
+      FlowStatus resultingStatus,
+      Outcome outcome,
+      int attempts,
+      Map<RetryReason, Integer> retries,
+      Duration latency,
+      @Nullable Throwable failure) {
+    this(
+        flowTypeName, flowId, kind, checkpoint, false, resultingStatus, outcome, attempts, retries, latency, failure);
+  }
+
+  /**
+   * Whether the write has a Transition: its checkpoint's, or the last step's merged into the final save. Count
+   * committed Transitions with this: {@code checkpoint().hasTransition()} misses the merged ones.
+   */
+  public boolean hasTransition() {
+    return mergedTransition || (checkpoint != null && checkpoint.hasTransition());
   }
 
   /** The retries for {@code reason}: zero if none. */
