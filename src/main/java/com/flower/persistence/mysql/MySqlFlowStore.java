@@ -11,6 +11,7 @@ import com.flower.persistence.FlowStatus;
 import com.flower.persistence.FlowStore;
 import com.flower.persistence.FlowSubmission;
 import com.flower.persistence.FlowWrite;
+import com.flower.persistence.PreparedStart;
 import com.flower.persistence.StoredFlow;
 import io.vertx.core.Future;
 import io.vertx.core.buffer.Buffer;
@@ -164,6 +165,7 @@ public final class MySqlFlowStore implements FlowStore {
   private final String selectOne;
   private final String selectRunning;
   private final String selectByKeyForUpdate;
+  private final String firstCheckpoint;
 
   /** A standalone store: {@link FlowStoreTables#DEFAULT}, no hook. */
   public MySqlFlowStore(Pool pool) {
@@ -250,6 +252,12 @@ public final class MySqlFlowStore implements FlowStore {
     selectOne = tables.render("SELECT " + COLUMNS + " FROM {flow} WHERE flow_id = ?");
     selectRunning = tables.render("SELECT " + COLUMNS + " FROM {flow} WHERE `status` IN ('SUBMITTED', 'RUNNING')");
     selectByKeyForUpdate = tables.render("SELECT " + COLUMNS + " FROM {flow} WHERE flow_key = ? FOR UPDATE");
+    // What a save at BEFORE_FLOW writes over a SUBMITTED record
+    firstCheckpoint =
+        tables.render(
+            "UPDATE {flow} SET `status` = 'RUNNING', `version` = `version` + 1, `at` = 'BEFORE_FLOW', execute_at = NULL,"
+                + " `checkpoint` = ?, failure = NULL, updated_at = UTC_TIMESTAMP(3) "
+                + "WHERE flow_key = ? AND flow_id = ? AND `version` = ? AND `status` = 'SUBMITTED' AND flow_type_name = ?");
   }
 
   public FlowStoreTables tables() {
@@ -868,6 +876,61 @@ public final class MySqlFlowStore implements FlowStore {
     return tx.preparedQuery(selectByKeyForUpdate)
         .execute(Tuple.of(flowKey))
         .map(rows -> rows.size() == 0 ? Optional.empty() : Optional.of(toStored(rows.iterator().next())));
+  }
+
+  /**
+   * Whether {@link #saveFirstCheckpoint} would write {@code start}'s checkpoint: what a save of it would accept. One
+   * it wouldn't is left to the Flow's own save at {@code BEFORE_FLOW}, which fails as usual.
+   */
+  public static boolean acceptsFirstCheckpoint(PreparedStart start) {
+    return accepted(start, start.checkpoint()) == null;
+  }
+
+  /** Why a save wouldn't accept {@code checkpoint}, {@code start}'s; null if it would. */
+  @Nullable
+  private static IllegalArgumentException accepted(PreparedStart start, byte[] checkpoint) {
+    try {
+      validate(start.flowId(), start.flowTypeName());
+      validateColumns(start.flowId(), null, checkpoint.length);
+      return null;
+    } catch (IllegalArgumentException e) {
+      return e;
+    }
+  }
+
+  /**
+   * Writes a {@link PreparedStart}'s {@code BEFORE_FLOW} checkpoint over the SUBMITTED record it was prepared from,
+   * in the caller's transaction {@code tx}, as the Flow's save at {@code BEFORE_FLOW} would: RUNNING, one version
+   * later, without a due time. No hook: the caller fences the write, e.g. by acquiring the Flow in {@code tx}. Never
+   * begins, commits or rolls back; a database error fails the returned future as it is, for the caller's
+   * transaction to end with.
+   *
+   * @param flowKey the Flow's {@code flow_key}
+   * @param start what to write, which {@link #acceptsFirstCheckpoint} accepts
+   * @return the record's new version, once written; fails if the record isn't the one {@code start} was prepared
+   *     from, SUBMITTED at its version
+   */
+  public Future<Long> saveFirstCheckpoint(SqlConnection tx, long flowKey, PreparedStart start) {
+    if (tx.transaction() == null) {
+      return Future.failedFuture(new IllegalStateException("The connection isn't in a transaction"));
+    }
+    byte[] checkpoint = start.checkpoint();
+    IllegalArgumentException refused = accepted(start, checkpoint);
+    if (refused != null) {
+      return Future.failedFuture(refused);
+    }
+    return tx.preparedQuery(firstCheckpoint)
+        .execute(
+            Tuple.of(
+                Buffer.buffer(checkpoint), flowKey, start.flowId(), start.expectedVersion(), start.flowTypeName()))
+        .compose(
+            rows ->
+                rows.rowCount() == 1
+                    ? Future.succeededFuture(start.savedVersion())
+                    : Future.failedFuture(
+                        new IllegalStateException(
+                            "Flow " + start.flowId() + " isn't SUBMITTED at version " + start.expectedVersion()
+                                + " with key " + flowKey + ": its BEFORE_FLOW checkpoint wasn't written")));
   }
 
   @Override
