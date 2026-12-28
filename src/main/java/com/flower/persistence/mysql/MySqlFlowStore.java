@@ -946,45 +946,77 @@ public final class MySqlFlowStore implements FlowStore {
     return stored;
   }
 
+  /**
+   * The record of a row read.
+   *
+   * @throws InvalidFlowRecordException if the row can't be used as it is: an unknown status or checkpoint name,
+   *     columns that contradict each other, or values {@link StoredFlow} refuses
+   */
   static StoredFlow toStored(Row row) {
     String flowId = row.getString("flow_id");
     String flowTypeName = row.getString("flow_type_name");
     long version = row.getLong("version");
-    FlowStatus status = FlowStatus.valueOf(row.getString("status"));
+    String statusName = row.getString("status");
     String at = row.getString("at");
+    FlowStatus status;
+    try {
+      status = FlowStatus.valueOf(statusName);
+    } catch (IllegalArgumentException e) {
+      throw new InvalidFlowRecordException(flowId, at, "unknown status '" + statusName + "'", e);
+    }
     if (status == FlowStatus.SUBMITTED) {
       LocalDateTime startAt = row.getLocalDateTime("execute_at");
       Buffer initialState = row.getBuffer("checkpoint");
       if (at != null || initialState == null) {
-        throw new IllegalStateException(
-            "Flow " + flowId + " is SUBMITTED, " + (at != null ? "but saved at " + at : "without its initial state"));
+        throw new InvalidFlowRecordException(
+            flowId, at, at != null ? "it's SUBMITTED, but saved at a checkpoint" : "it's SUBMITTED without its"
+                + " initial state", null);
       }
-      return StoredFlow.submitted(
-          flowId, flowTypeName, version, startAt == null ? null : fromDb(startAt), initialState.getBytes());
+      try {
+        return StoredFlow.submitted(
+            flowId, flowTypeName, version, startAt == null ? null : fromDb(startAt), initialState.getBytes());
+      } catch (IllegalArgumentException e) {
+        throw new InvalidFlowRecordException(flowId, null, String.valueOf(e.getMessage()), e);
+      }
     }
     if (at == null) {
       String failure = row.getString("failure");
       if (status != FlowStatus.FAILED) {
-        throw new IllegalStateException("Flow " + flowId + " is " + status + " without a checkpoint");
+        throw new InvalidFlowRecordException(flowId, null, "it's " + status + " without a checkpoint", null);
       }
-      return StoredFlow.failed(flowId, flowTypeName, version, failure == null ? "" : failure);
+      try {
+        return StoredFlow.failed(flowId, flowTypeName, version, failure == null ? "" : failure);
+      } catch (IllegalArgumentException e) {
+        throw new InvalidFlowRecordException(flowId, null, String.valueOf(e.getMessage()), e);
+      }
+    }
+    Checkpoint checkpointAt;
+    try {
+      checkpointAt = Checkpoint.valueOf(at);
+    } catch (IllegalArgumentException e) {
+      throw new InvalidFlowRecordException(flowId, at, "this version knows no such checkpoint", e);
     }
     LocalDateTime executeAt = row.getLocalDateTime("execute_at");
     Buffer checkpoint = row.getBuffer("checkpoint");
     if (checkpoint == null) {
-      throw new IllegalStateException("Flow " + flowId + " is saved at " + at + " without its checkpoint");
+      throw new InvalidFlowRecordException(flowId, at, "it's saved without its checkpoint", null);
     }
-    StoredFlow stored =
-        StoredFlow.saved(
-            flowId,
-            flowTypeName,
-            version,
-            Checkpoint.valueOf(at),
-            executeAt == null ? null : fromDb(executeAt),
-            checkpoint.getBytes());
+    StoredFlow stored;
+    try {
+      stored =
+          StoredFlow.saved(
+              flowId,
+              flowTypeName,
+              version,
+              checkpointAt,
+              executeAt == null ? null : fromDb(executeAt),
+              checkpoint.getBytes());
+    } catch (IllegalArgumentException e) {
+      throw new InvalidFlowRecordException(flowId, at, String.valueOf(e.getMessage()), e);
+    }
     if (stored.status() != status) {
-      throw new IllegalStateException(
-          "Flow " + flowId + " is stored as " + status + ", but saved at " + at + " (" + stored.status() + ")");
+      throw new InvalidFlowRecordException(
+          flowId, at, "it's stored as " + status + ", but its checkpoint is " + stored.status() + "'s", null);
     }
     return stored;
   }
